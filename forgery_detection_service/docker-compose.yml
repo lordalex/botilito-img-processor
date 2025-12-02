@@ -1,0 +1,7 @@
+version: '3.8'
+services:
+  forgery-detector:
+    build: .
+    ports:
+      - "8000:8000"
+    image: forgery-detector:latest
