@@ -188,3 +188,20 @@ button:disabled {
   font-weight: bold;
   text-align: center;
 }
+
+.image-preview video {
+  width: 100%;
+  border-radius: 8px;
+  box-shadow: 0 2px 8px rgba(0,0,0,0.1);
+}
+
+.detection-result-item {
+  border: 1px solid var(--border-color);
+  padding: 1.5rem;
+  border-radius: 8px;
+  margin-bottom: 1.5rem;
+}
+
+.detection-result-item:last-child {
+  margin-bottom: 0;
+}

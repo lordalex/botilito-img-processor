@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.pyc
+*.log
+.env
+venv/
+.pytest_cache/
+
+# Node.js
+node_modules/
+dist/
+build/
+.parcel-cache/
+
+# macOS
+.DS_Store
+
+# VSCode
+.vscode/
+
+# Docker
+*.swp
+.dockerignore
+Dockerfile.bak
+docker-compose.yml.bak
+
+# IDEs and other tools
+.idea/
+.project
+.settings
+.classpath
+.cproject
+.buildpath
+
+# Test image
+test_image.jpg
+docker-compose.yml
+nginx/
+

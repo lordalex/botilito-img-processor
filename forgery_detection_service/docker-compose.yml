@@ -1,7 +1,39 @@
 version: '3.8'
+
 services:
   forgery-detector:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: forgery-detector:latest
     ports:
       - "8000:8000"
-    image: forgery-detector:latest
+    networks:
+      - app-network
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    image: frontend:latest
+    ports:
+      - "5173:5173"
+    networks:
+      - app-network
+    command: npm run dev
+
+  nginx:
+    image: nginx:latest
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf
+    depends_on:
+      - forgery-detector
+      - frontend
+    networks:
+      - app-network
+
+networks:
+  app-network:
+    driver: bridge
