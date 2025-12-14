@@ -7,7 +7,8 @@ services:
       dockerfile: Dockerfile
     image: forgery-detector:latest
     ports:
-      - "8000:8000"
+      # Fixed: Host 9000 -> Container 8000 (Where Uvicorn listens)
+      - "9000:8000"
     networks:
       - app-network
 
@@ -17,7 +18,8 @@ services:
       dockerfile: Dockerfile
     image: frontend:latest
     ports:
-      - "5173:5173"
+      # Fixed: Host 5183 -> Container 5173 (Where Vite/React listens)
+      - "5183:5173"
     networks:
       - app-network
     command: npm run dev
@@ -25,7 +27,8 @@ services:
   nginx:
     image: nginx:latest
     ports:
-      - "80:80"
+      # Fixed: Host 8100 -> Container 80 (Standard Nginx port)
+      - "8100:80"
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf
     depends_on:
@@ -37,3 +40,4 @@ services:
 networks:
   app-network:
     driver: bridge
+
