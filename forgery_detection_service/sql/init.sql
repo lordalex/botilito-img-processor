@@ -1,0 +1,8 @@
+CREATE TABLE IF NOT EXISTS job_queue (
+    job_id VARCHAR(50) PRIMARY KEY,
+    status VARCHAR(20) NOT NULL DEFAULT 'queued',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    result JSONB,
+    error TEXT
+);

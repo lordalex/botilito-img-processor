@@ -1,0 +1,111 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Forensic Analysis API (Chunked)",
+    "version": "2.0.0",
+    "description": "Supports large file uploads via chunking to bypass memory limits."
+  },
+  "servers": [
+    { "url": "https://your-ref.supabase.co/functions/v1/analysis" }
+  ],
+  "paths": {
+    "/upload_session": {
+      "post": {
+        "summary": "Handle Chunked Uploads",
+        "description": "Orchestrates initialization, chunk transmission, and finalization.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  { "$ref": "#/components/schemas/ActionInit" },
+                  { "$ref": "#/components/schemas/ActionChunk" },
+                  { "$ref": "#/components/schemas/ActionFinish" }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Action Result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    { "$ref": "#/components/schemas/ResponseInit" },
+                    { "$ref": "#/components/schemas/ResponseChunk" },
+                    { "$ref": "#/components/schemas/ResponseFinish" }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/status/{jobId}": {
+      "get": {
+         "summary": "Get Status",
+         "parameters": [{ "name": "jobId", "in": "path", "required": true, "schema": { "type": "string" } }],
+         "responses": { "200": { "description": "Job Status" } }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ActionInit": {
+        "type": "object",
+        "required": ["action", "filename", "total_chunks", "file_hash"],
+        "properties": {
+          "action": { "type": "string", "enum": ["init"] },
+          "filename": { "type": "string" },
+          "total_chunks": { "type": "integer" },
+          "total_size": { "type": "integer" },
+          "file_hash": { "type": "string" },
+          "use_cache": { "type": "boolean", "default": true }
+        }
+      },
+      "ActionChunk": {
+        "type": "object",
+        "required": ["action", "upload_id", "chunk_index", "chunk_b64"],
+        "properties": {
+          "action": { "type": "string", "enum": ["chunk"] },
+          "upload_id": { "type": "string" },
+          "chunk_index": { "type": "integer" },
+          "chunk_b64": { "type": "string", "description": "Base64 encoded chunk (max 5MB)" }
+        }
+      },
+      "ActionFinish": {
+        "type": "object",
+        "required": ["action", "upload_id", "file_hash"],
+        "properties": {
+          "action": { "type": "string", "enum": ["finish"] },
+          "upload_id": { "type": "string" },
+          "file_hash": { "type": "string" }
+        }
+      },
+      "ResponseInit": {
+        "type": "object",
+        "properties": {
+          "upload_id": { "type": "string" },
+          "status": { "type": "string" }
+        }
+      },
+      "ResponseChunk": {
+        "type": "object",
+        "properties": {
+          "status": { "type": "string", "example": "ok" },
+          "index": { "type": "integer" }
+        }
+      },
+      "ResponseFinish": {
+        "type": "object",
+        "properties": {
+          "job_id": { "type": "string" },
+          "status": { "type": "string", "example": "processing" }
+        }
+      }
+    }
+  }
+}

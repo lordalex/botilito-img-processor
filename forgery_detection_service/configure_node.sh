@@ -80,6 +80,8 @@ cat > nginx/nginx.conf <<EOF
 events {}
 
 http {
+    client_max_body_size 100M;
+    client_max_body_size 100M;
     server {
 EOF
 

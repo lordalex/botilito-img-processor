@@ -1,39 +1,58 @@
 version: '3.8'
 
 services:
+  # Internal Job Database
+  db:
+    image: postgres:15-alpine
+    restart: always
+    environment:
+      - POSTGRES_USER=user
+      - POSTGRES_PASSWORD=password
+      - POSTGRES_DB=forgery_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./sql/init.sql:/docker-entrypoint-initdb.d/init.sql
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U user -d forgery_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # Python API (Needs R2 Credentials)
   forgery-detector:
     build:
       context: .
       dockerfile: Dockerfile
     image: forgery-detector:latest
     ports:
-      # Fixed: Host 9000 -> Container 8000 (Where Uvicorn listens)
       - "9000:8000"
+    environment:
+      - DATABASE_URL=postgresql://user:password@db:5432/forgery_db
+      # R2 Storage Credentials (Read from .env)
+      - R2_ACCOUNT_ID=${R2_ACCOUNT_ID}
+      - R2_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID}
+      - R2_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY}
+      - R2_BUCKET_NAME=${R2_BUCKET_NAME}
+      - R2_PUBLIC_URL=${R2_PUBLIC_URL}
+    depends_on:
+      db:
+        condition: service_healthy
     networks:
       - app-network
 
-  frontend:
-    build:
-      context: ./frontend
-      dockerfile: Dockerfile
-    image: frontend:latest
-    ports:
-      # Fixed: Host 5183 -> Container 5173 (Where Vite/React listens)
-      - "5183:5173"
-    networks:
-      - app-network
-    command: npm run dev
-
+  # Nginx Gateway
   nginx:
     image: nginx:latest
     ports:
-      # Fixed: Host 8100 -> Container 80 (Standard Nginx port)
-      - "8100:80"
+      - "9080:80"
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf
     depends_on:
       - forgery-detector
-      - frontend
     networks:
       - app-network
 
@@ -41,3 +60,5 @@ networks:
   app-network:
     driver: bridge
 
+volumes:
+  postgres_data:

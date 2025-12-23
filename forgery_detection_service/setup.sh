@@ -21,6 +21,8 @@ if [ "$protocol" == "https" ]; then
     cat > nginx/nginx.conf <<EOL
 events {}
 http {
+    client_max_body_size 100M;
+    client_max_body_size 100M;
     server {
         listen 443 ssl;
         server_name localhost;
@@ -53,6 +55,8 @@ else
     cat > nginx/nginx.conf <<EOL
 events {}
 http {
+    client_max_body_size 100M;
+    client_max_body_size 100M;
     server {
         listen 80;
         server_name localhost;

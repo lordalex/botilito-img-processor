@@ -1,134 +1,209 @@
 import numpy as np
 import cv2
-import random
-from skimage.feature import hog
 from skimage.segmentation import slic
 from skimage.util import img_as_float
-from skimage import color
+from skimage import graph
 from scipy.spatial.distance import euclidean
-from PIL import Image, ImageChops, ImageEnhance
+from PIL import Image
 import io
 import pywt
+from app.config import ALGO_PARAMS
 
-def run_slic_detection(image_rgb, gray, iterations=10):
-    """
-    Iterative SLIC-based forgery detection.
-    This is the original detection algorithm.
-    """
-    param_ranges = {
-        'n_segments': (50, 250),
-        'compactness': (5, 30),
-        'sigma': (0.5, 1.5)
-    }
+def get_local_entropy(gray, ksize=9):
+    # Approximation of local complexity using standard deviation
+    mu = cv2.blur(gray, (ksize, ksize))
+    mu2 = cv2.blur(gray*gray, (ksize, ksize))
+    sigma = np.sqrt(np.abs(mu2 - mu*mu))
+    return sigma
 
-    grad_map, hog_map = get_splicing_features(gray)
-    accumulator = np.zeros(gray.shape, dtype=float)
-
-    for _ in range(iterations):
-        params = {
-            'n_segments': random.randint(*param_ranges['n_segments']),
-            'compactness': random.uniform(*param_ranges['compactness']),
-            'sigma': random.uniform(*param_ranges['sigma'])
-        }
-        accumulator += slic_pass(image_rgb, gray.shape, grad_map, hog_map, params)
-
-    final_prob = accumulator / iterations
-    return (final_prob - final_prob.min()) / (final_prob.max() - final_prob.min() + 1e-8)
-
-def get_splicing_features(image_gray):
-    dx = cv2.Sobel(image_gray, cv2.CV_64F, 1, 0, ksize=3)
-    dy = cv2.Sobel(image_gray, cv2.CV_64F, 0, 1, ksize=3)
-    grad_mag = np.sqrt(dx**2 + dy**2)
+def sigmoid_normalize(heatmap, params=None, raw_max=None, modifiers=None):
+    if heatmap is None: return np.zeros((10,10), dtype=float)
+    if modifiers is None: modifiers = {"floor_mult": 1.0, "suppression_mult": 1.0, "center_shift": 0.0}
     
-    p5, p95 = np.percentile(grad_mag, 5), np.percentile(grad_mag, 95)
-    grad_mag = np.clip((grad_mag - p5) / (p95 - p5 + 1e-8), 0, 1)
-
-    _, hog_image = hog(image_gray, orientations=9, pixels_per_cell=(8, 8),
-                       cells_per_block=(2, 2), visualize=True, block_norm='L2-Hys')
+    defaults = ALGO_PARAMS["common"]
     
-    p5, p95 = np.percentile(hog_image, 5), np.percentile(hog_image, 95)
-    hog_image = np.clip((hog_image - p5) / (p95 - p5 + 1e-8), 0, 1)
+    # Apply Modifiers
+    floor = defaults["absolute_floor"] * modifiers["floor_mult"]
+    center = defaults["sigmoid_center"] + modifiers["center_shift"]
+    sens = params.get("sensitivity", defaults["sigmoid_sensitivity"])
     
-    return grad_mag, hog_image
-
-def slic_pass(image, gray_shape, grad_map, hog_map, params):
-    segments = slic(img_as_float(image), 
-                    n_segments=params['n_segments'], 
-                    compactness=params['compactness'], 
-                    sigma=params['sigma'],
-                    start_label=1)
+    heatmap = np.nan_to_num(heatmap, copy=False, nan=0.0)
     
-    unique_segments = np.unique(segments)
-    segment_features = []
+    # 1. Absolute Floor Check
+    if raw_max is not None and raw_max < floor:
+        return np.zeros_like(heatmap)
 
-    for seg_val in unique_segments:
-        mask = (segments == seg_val)
-        stats = [
-            np.mean(grad_map[mask]), np.std(grad_map[mask]),
-            np.mean(hog_map[mask]), np.std(hog_map[mask])
-        ]
-        segment_features.append(stats)
+    # 2. Adaptive Suppression
+    # In 'Nature' mode, this subtracts 2x Median to kill background noise.
+    median_val = np.median(heatmap)
+    heatmap = np.maximum(heatmap - (median_val * modifiers["suppression_mult"]), 0)
+
+    # 3. Normalize
+    mn = np.percentile(heatmap, 5)
+    mx = np.percentile(heatmap, 99)
+    
+    if (mx - mn) < defaults["min_contrast"]: 
+        return np.zeros_like(heatmap)
+    
+    norm = np.clip((heatmap - mn) / (mx - mn), 0, 1)
+    
+    return 1 / (1 + np.exp(-sens * (norm - center)))
+
+def run_slic_detection(image_rgb, gray, p=None, mods=None):
+    if p is None: p = ALGO_PARAMS["slic"]
+    try:
+        segments = slic(img_as_float(image_rgb), n_segments=p["n_segments"], compactness=p["compactness"], sigma=p["sigma"], start_label=1)
+        img_lab = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2LAB)
         
-    segment_features = np.array(segment_features)
-    
-    global_center = np.median(segment_features, axis=0)
-    heatmap_pass = np.zeros(gray_shape, dtype=float)
-    
-    dists = [euclidean(stats, global_center) for stats in segment_features]
-    dists = np.array(dists)
-    
-    if dists.max() > 0:
-        dists = (dists - dists.min()) / (dists.max() - dists.min())
-    else:
-        dists = np.zeros_like(dists)
+        unique_segments = np.unique(segments)
+        if len(unique_segments) < 2: return np.zeros_like(gray, dtype=float)
+
+        seg_vals = np.zeros((unique_segments.max() + 1, 3))
+        for s in unique_segments:
+            mask = (segments == s)
+            seg_vals[s] = np.mean(img_lab[mask], axis=0)
+
+        rag = graph.RAG(segments)
+        heatmap = np.zeros(gray.shape, dtype=float)
         
-    for i, seg_val in enumerate(unique_segments):
-        heatmap_pass[segments == seg_val] = dists[i]
+        for n in rag.nodes:
+            if n == 0: continue
+            my_val = seg_vals[n]
+            diffs = []
+            for neighbor in rag.neighbors(n):
+                dist = np.linalg.norm(my_val - seg_vals[neighbor])
+                denom = np.linalg.norm(my_val) + np.linalg.norm(seg_vals[neighbor]) + 1e-5
+                diffs.append(dist / denom)
+            if diffs: heatmap[segments == n] = np.mean(diffs)
+
+        return sigmoid_normalize(heatmap, p, modifiers=mods)
+    except: return np.zeros_like(gray, dtype=float)
+
+def run_ela_detection(image_pil, quality=90, p=None, mods=None):
+    """
+    TEXTURE-AWARE ELA
+    Divides ELA Error by Local Complexity. 
+    High Error in High Texture = Normal.
+    High Error in Flat Area = Fake.
+    """
+    if p is None: p = ALGO_PARAMS["ela"]
+    def get_diff_np(q):
+        buffer = io.BytesIO()
+        img_copy = Image.new(image_pil.mode, image_pil.size); img_copy.paste(image_pil)
+        img_copy.save(buffer, 'JPEG', quality=q); buffer.seek(0)
+        resaved = Image.open(buffer)
+        if image_pil.mode != 'RGB': orig = image_pil.convert('RGB')
+        else: orig = image_pil
+        if resaved.mode != 'RGB': resaved = resaved.convert('RGB')
+        diff = np.abs(np.array(orig).astype(float) - np.array(resaved).astype(float))
+        return np.mean(diff, axis=2)
+
+    try:
+        accum = np.zeros_like(np.array(image_pil.convert('L')), dtype=float)
+        for q in p["quality_passes"]: accum += get_diff_np(q)
+        avg_diff = accum / len(p["quality_passes"])
         
-    return heatmap_pass
+        raw_max_val = np.max(avg_diff)
+        
+        # --- NEW: Texture Division ---
+        gray = np.array(image_pil.convert('L')).astype(float)
+        local_texture = get_local_entropy(gray, ksize=15)
+        
+        # Normalize Error relative to Texture
+        # Adding constant to avoid division by zero or over-suppression in sky
+        suppressed = avg_diff / (local_texture + 10.0) 
+        
+        blurred = cv2.GaussianBlur(suppressed, p["blur_kernel"], 0)
+        
+        # Scale up for raw check since we divided it down
+        return sigmoid_normalize(blurred * p["amplification"] * 5.0, p, raw_max=raw_max_val, modifiers=mods)
+    except: return np.zeros_like(gray, dtype=float)
 
-def run_ela_detection(image_pil, quality=90):
-    """
-    Error Level Analysis (ELA) forgery detection.
-    """
-    buffer = io.BytesIO()
-    image_pil.save(buffer, 'JPEG', quality=quality)
-    buffer.seek(0)
-    temp_image = Image.open(buffer)
+def run_noise_detection(gray, p=None, mods=None):
+    if p is None: p = ALGO_PARAMS["noise"]
+    denoised = cv2.fastNlMeansDenoising(gray, None, p["denoise_strength"], 7, 21)
+    noise_residual = cv2.absdiff(gray, denoised).astype(float)
     
-    ela_image = ImageChops.difference(image_pil, temp_image)
+    local_texture = get_local_entropy(gray.astype(float), ksize=25)
     
-    extrema = ela_image.getextrema()
-    max_diff = max([ex[1] for ex in extrema])
-    if max_diff == 0: max_diff = 1
+    # Aggressive Texture Penalization
+    normalized_noise = noise_residual / (local_texture + 30.0) 
     
-    scale = 255.0 / max_diff
-    ela_image = ImageEnhance.Brightness(ela_image).enhance(scale)
+    features = cv2.GaussianBlur(normalized_noise, p["blur_kernel"], 0)
+    raw_max = np.max(features)
     
-    ela_np = np.array(ela_image)
-    if len(ela_np.shape) == 3 and ela_np.shape[2] == 3:
-        ela_gray = cv2.cvtColor(ela_np, cv2.COLOR_RGB2GRAY)
-    else:
-        ela_gray = ela_np
+    return sigmoid_normalize(features, p, raw_max=raw_max * 100, modifiers=mods)
 
-    return (ela_gray - ela_gray.min()) / (ela_gray.max() - ela_gray.min() + 1e-8)
+def run_frequency_analysis(gray, p=None, mods=None):
+    if p is None: p = ALGO_PARAMS["frequency"]
+    
+    # Skip Frequency Check for Nature Images (too chaotic)
+    if mods and mods.get("floor_mult", 1.0) > 1.5:
+        return np.zeros_like(gray, dtype=float)
 
-def run_noise_detection(gray):
-    """
-    Wavelet-based noise analysis.
-    """
-    coeffs2 = pywt.dwt2(gray, 'haar')
-    LL, (LH, HL, HH) = coeffs2
+    f = np.fft.fft2(gray.astype(float))
+    fshift = np.fft.fftshift(f)
+    mag = 20 * np.log(np.abs(fshift) + 1e-5)
+    rows, cols = gray.shape
+    crow, ccol = rows//2 , cols//2
+    mask = p["high_pass"]
+    mag[crow-mask:crow+mask, ccol-mask:ccol+mask] = 0
     
-    # Normalize the high-frequency components
-    LH = (LH - LH.min()) / (LH.max() - LH.min() + 1e-8)
-    HL = (HL - HL.min()) / (HL.max() - HL.min() + 1e-8)
-    HH = (HH - HH.min()) / (HH.max() - HH.min() + 1e-8)
-    
-    # Combine the high-frequency components to create a noise map
-    noise_map = (LH + HL + HH) / 3.0
-    
-    # Resize to original image size
-    noise_map_full = cv2.resize(noise_map, (gray.shape[1], gray.shape[0]))
-    
-    return noise_map_full
+    blur = cv2.GaussianBlur(mag, (5,5), 0)
+    std = np.std(blur)
+    score = 0.0
+    if std > 0:
+        ratio = np.max(blur) / std
+        if ratio > 7.0: score = 1.0 # High peak = Artificial Grid
+        
+    heatmap = np.full(gray.shape, score * 255, dtype=float)
+    return sigmoid_normalize(heatmap, p, modifiers=mods)
+
+def run_dct_analysis(gray, p=None, mods=None):
+    if p is None: p = ALGO_PARAMS["dct"]
+    h, w = gray.shape
+    h_c = (h // 8) * 8; w_c = (w // 8) * 8
+    gray = gray[:h_c, :w_c]
+    row_diff = np.abs(gray[8:, :] - gray[:-8, :])
+    col_diff = np.abs(gray[:, 8:] - gray[:, :-8])
+    grid_map = np.zeros_like(gray, dtype=float)
+    grid_map[8:, :] += row_diff
+    grid_map[:, 8:] += col_diff
+    raw_max = np.max(grid_map)
+    return sigmoid_normalize(cv2.GaussianBlur(grid_map, p["blur_kernel"], 0), p, raw_max=raw_max, modifiers=mods)
+
+def run_copy_move_detection(image_cv, p=None, mods=None):
+    if p is None: p = ALGO_PARAMS["clone"]
+    orb = cv2.ORB_create(nfeatures=1500, scoreType=cv2.ORB_FAST_SCORE)
+    kp, des = orb.detectAndCompute(image_cv, None)
+    heatmap = np.zeros(image_cv.shape[:2], dtype=float)
+    if des is None or len(des) < 5: return heatmap
+    bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
+    try: matches = bf.knnMatch(des, des, k=2)
+    except: return heatmap
+    count = 0
+    for m, n in matches:
+        if m.distance < 0.70 * n.distance:
+            p1 = kp[m.queryIdx].pt; p2 = kp[m.trainIdx].pt
+            if euclidean(p1, p2) > p["min_distance"]: 
+                cv2.line(heatmap, (int(p1[0]), int(p1[1])), (int(p2[0]), int(p2[1])), 1.0, 2)
+                cv2.circle(heatmap, (int(p1[0]), int(p1[1])), 20, 1.0, -1)
+                cv2.circle(heatmap, (int(p2[0]), int(p2[1])), 20, 1.0, -1)
+                count += 1
+    if count < 4: return np.zeros_like(heatmap)
+    return sigmoid_normalize(cv2.GaussianBlur(heatmap, p["blur_kernel"], 0), p, modifiers=mods)
+
+def run_temporal_analysis(frames, p=None, mods=None):
+    if p is None: p = ALGO_PARAMS["temporal"]
+    if len(frames) < 3: return None
+    target_idx = len(frames) // 2
+    target_gray = cv2.cvtColor(frames[target_idx], cv2.COLOR_BGR2GRAY)
+    diff_accum = np.zeros_like(target_gray, dtype=float)
+    valid = 0
+    for i in range(len(frames)):
+        if i == target_idx: continue
+        ng = cv2.cvtColor(frames[i], cv2.COLOR_BGR2GRAY)
+        diff_accum += cv2.absdiff(target_gray, ng)
+        valid += 1
+    if valid > 0: diff_accum /= valid
+    return sigmoid_normalize(cv2.GaussianBlur(diff_accum, p["blur_kernel"], 0), p, modifiers=mods)
