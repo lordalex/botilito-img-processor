@@ -9,7 +9,8 @@ def extract_image_metadata(cnt, fname):
     meta={"filename":fname,"size":len(cnt),"software_detected":False,"exif":{}}
     try:
         p=Image.open(io.BytesIO(cnt)); meta.update({"width":p.width,"height":p.height,"format":p.format})
-        exif=p._getexif() or {}
+        exif=p._getexif() or {result: "No se encontro metadata EXIF en el archivo"}
+        print (exif)
         for k,v in exif.items():
             key=ExifTags.TAGS.get(k,k); val=_clean(v); meta["exif"][str(key)]=val
             if "adobe" in val.lower() or "photoshop" in val.lower(): meta["software_detected"]=True

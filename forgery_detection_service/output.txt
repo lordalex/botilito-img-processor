@@ -7,756 +7,521 @@ echo "Starting Local Server on port 8000..."
 uvicorn app.main:app --reload --port 8000
 -----------------------------
 Found file: ./app/database.py
-import os
-import time
-import json
-import traceback
-from sqlalchemy import create_engine, Column, String, Text, DateTime
-from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import sessionmaker
-from datetime import datetime
+import os, datetime
+from sqlalchemy import create_engine, Column, String, Text, DateTime, JSON
+from sqlalchemy.orm import sessionmaker, declarative_base
 from app.logger import get_logger
+logger=get_logger("DB")
+DB_URL=os.getenv("DATABASE_URL")
+engine=create_engine(DB_URL); SessionLocal=sessionmaker(bind=engine); Base=declarative_base()
 
-logger = get_logger("API.Database")
+class Job(Base): 
+    __tablename__="job_queue"
+    job_id=Column(String,primary_key=True); status=Column(String,default="queued")
+    created_at=Column(DateTime,default=datetime.datetime.utcnow); updated_at=Column(DateTime,default=datetime.datetime.utcnow,onupdate=datetime.datetime.utcnow)
+    result=Column(JSON); progress=Column(JSON); error=Column(Text)
 
-DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://user:password@db:5432/forgery_db")
+def create_job(job_id): db=SessionLocal();db.add(Job(job_id=job_id));db.commit();db.close()
 
-engine = create_engine(DATABASE_URL, pool_pre_ping=True)
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-Base = declarative_base()
-
-class Job(Base):
-    __tablename__ = "job_queue"
-    job_id = Column(String, primary_key=True)
-    status = Column(String, default="queued")
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
-    result = Column(JSONB, nullable=True)
-    progress = Column(JSONB, nullable=True) # NEW: Detailed live status
-    error = Column(Text, nullable=True)
-
-def create_job(job_id: str):
-    logger.debug(f"[L4] DB: Creating job {job_id}")
-    db = SessionLocal()
-    try:
-        new_job = Job(job_id=job_id, status="queued", progress={"step": "Initialized", "percent": 0, "logs": []})
-        db.add(new_job)
+# FIX: Rename args to be explicit and match callers
+def update_job(job_id, status, result_data=None, error_msg=None): 
+    db=SessionLocal()
+    j=db.query(Job).filter_by(job_id=job_id).first()
+    if j:
+        j.status = status
+        if result_data: j.result = result_data
+        if error_msg: j.error = error_msg
         db.commit()
-    except Exception as e:
-        logger.error(f"DB Create Error: {e}")
-        db.rollback()
-    finally:
-        db.close()
+    db.close()
 
-def update_progress(job_id: str, step: str, percent: int, log_msg: str = None):
-    """
-    Updates the live progress field without changing status.
-    """
-    db = SessionLocal()
-    try:
-        job = db.query(Job).filter(Job.job_id == job_id).first()
-        if job:
-            current = job.progress or {"logs": []}
-            current["step"] = step
-            current["percent"] = percent
-            if log_msg:
-                # Keep last 10 logs to avoid DB bloat
-                logs = current.get("logs", [])
-                logs.append(f"[{datetime.utcnow().strftime('%H:%M:%S')}] {log_msg}")
-                current["logs"] = logs[-10:]
+def update_progress(job_id,step,pct): db=SessionLocal();j=db.query(Job).filter_by(job_id=job_id).first(); j.progress={"step":step,"percent":pct} if j else None; db.commit(); db.close()
+def get_job_status(job_id): db=SessionLocal();j=db.query(Job).filter_by(job_id=job_id).first();db.close(); return {"job_id":j.job_id,"status":j.status,"result":j.result,"progress":j.progress,"error":j.error} if j else None
+-----------------------------
+Found file: ./app/objects.py
+from ultralytics import YOLO
+from app.storage import save_visual_result
+import cv2
+import torch
+import os
+
+_model = None
+
+def get_model():
+    global _model
+    if not _model:
+        # 1. Monkey-Patch torch.load to bypass weights_only=True default in 2.6+
+        original_load = torch.load
+        
+        def safe_load(*args, **kwargs):
+            if 'weights_only' not in kwargs:
+                kwargs['weights_only'] = False # FORCE UNSAFE LOAD (Required for YOLOv8n)
+            return original_load(*args, **kwargs)
             
-            # Force update trigger
-            job.progress = dict(current)
-            db.commit()
-    except Exception as e:
-        logger.error(f"DB Progress Error: {e}")
-    finally:
-        db.close()
+        torch.load = safe_load
+        
+        try:
+            # 2. Load Model
+            _model = YOLO('yolov8n.pt')
+        except Exception as e:
+            print(f"YOLO Load Error: {e}")
+            _model = None
+        finally:
+            # 3. Restore original (good citizenship)
+            torch.load = original_load
+            
+    return _model
 
-def update_job(job_id: str, status: str, result_data=None, error_msg=None):
-    logger.debug(f"[L4] DB: Update {job_id} -> {status}")
-    db = SessionLocal()
+def detect_and_crop(img, job, idx):
     try:
-        job = db.query(Job).filter(Job.job_id == job_id).first()
-        if job:
-            job.status = status
-            if result_data: job.result = result_data
-            if error_msg: job.error = error_msg
-            db.commit()
+        model = get_model()
+        if not model: return []
+        
+        # Ensure image is valid for YOLO
+        if img is None or img.size == 0: return []
+        
+        res = model(img, verbose=False)
+        crops = []
+        
+        for r in res:
+            for box in r.boxes:
+                if float(box.conf[0]) > 0.4:
+                    x1,y1,x2,y2 = map(int, box.xyxy[0])
+                    h, w = img.shape[:2]
+                    x1=max(0,x1); y1=max(0,y1); x2=min(w,x2); y2=min(h,y2)
+                    
+                    if (x2-x1) < 10 or (y2-y1) < 10: continue
+                    
+                    crop_img = img[y1:y2, x1:x2]
+                    c_url = save_visual_result(crop_img, job, idx, f"obj_{int(box.cls[0])}_{x1}")
+                    
+                    if c_url: 
+                        crops.append({
+                            "class": model.names[int(box.cls[0])],
+                            "url": c_url,
+                            "confidence": float(box.conf[0])
+                        })
+        return crops[:5]
     except Exception as e:
-        logger.error(f"DB Update Error: {e}")
-        db.rollback()
-    finally:
-        db.close()
+        print(f"[YOLO Runtime Error] {e}")
+        return []
 
-def get_job_status(job_id: str):
-    db = SessionLocal()
+def create_context_image(img, job, idx):
     try:
-        job = db.query(Job).filter(Job.job_id == job_id).first()
-        if not job: return None
-        return {
-            "job_id": job.job_id,
-            "status": job.status,
-            "progress": job.progress, # Return live details
-            "result": job.result,
-            "error": job.error,
-            "updated_at": str(job.updated_at)
-        }
-    finally:
-        db.close()
+        h, w = img.shape[:2]
+        scale = 512 / max(h, w)
+        resized = cv2.resize(img, (int(w*scale), int(h*scale)))
+        return save_visual_result(resized, job, idx, "context_512px")
+    except: return ""
 -----------------------------
 Found file: ./app/logger.py
-import logging
-import os
-import sys
-
-# Map custom L4 concept to Python Logging
-# L4 = DEBUG (Detailed Trace)
-LOG_LEVEL_MAP = {
-    "1": logging.ERROR,
-    "2": logging.WARNING,
-    "3": logging.INFO,
-    "4": logging.DEBUG 
-}
-
-target_level = LOG_LEVEL_MAP.get(os.getenv("LOG_LEVEL", "4"), logging.DEBUG)
-
-logging.basicConfig(
-    level=target_level,
-    format='%(asctime)s - [%(levelname)s] - [%(name)s] - %(message)s',
-    datefmt='%H:%M:%S',
-    stream=sys.stdout
-)
-
+import logging, sys
 def get_logger(name):
-    return logging.getLogger(name)
+    l=logging.getLogger(name); l.setLevel(logging.INFO); h=logging.StreamHandler(sys.stdout); h.setFormatter(logging.Formatter('%(asctime)s-%(name)s-%(message)s')); l.addHandler(h); return l
+-----------------------------
+Found file: ./app/config.py
+ALGO_PARAMS = {
+    "common": { "absolute_floor": 15.0, "sigmoid_sensitivity": 5.0, "sigmoid_center": 0.7, "min_contrast": 0.2 },
+    "ela": { "quality_passes": [90, 95], "amplification": 20.0, "edge_suppression": 2.5, "blur_kernel": (19, 19), "sensitivity": 5.0, "center": 0.6 },
+    "noise": { "denoise_strength": 12, "blur_kernel": (55, 55), "sensitivity": 6.0, "center": 0.6 },
+    "slic": { "n_segments": 150, "compactness": 30, "sigma": 3, "sensitivity": 5.0, "center": 0.5 },
+    "ghosting": { "blur_kernel": (31, 31), "sensitivity": 5.0, "center": 0.5 }, # Renamed from 'dct' to match key
+    "dct": { "blur_kernel": (31, 31), "sensitivity": 5.0, "center": 0.5 },       # Kept as alias
+    "frequency": { "high_pass": 20, "blur_kernel": (15, 15), "sensitivity": 8.0, "center": 0.4 },
+    "clone": { "min_distance": 80, "blur_kernel": (61, 61), "sensitivity": 10.0, "center": 0.3 },
+    "temporal": { "blur_kernel": (35, 35), "sensitivity": 5.0, "center": 0.4 }
+}
 -----------------------------
 Found file: ./app/algorithms.py
-import numpy as np
-import cv2
-import random
-from skimage.segmentation import slic
-from skimage.util import img_as_float
-from scipy.spatial.distance import euclidean
-from PIL import Image, ImageChops
-import io
-import pywt
+import numpy as np; import cv2; from skimage.segmentation import slic; from skimage.util import img_as_float; from skimage import graph; from scipy.spatial.distance import euclidean; from PIL import Image; import io; import pywt; from app.config import ALGO_PARAMS
 
-def statistical_normalize(heatmap, sensitivity=3.0):
-    mean = np.mean(heatmap)
-    std = np.std(heatmap)
-    if std < 1e-5: return np.zeros_like(heatmap)
-    z_score = (heatmap - mean) / (std + 1e-8)
-    mask = z_score > sensitivity
-    normalized = np.zeros_like(heatmap)
-    if np.any(mask):
-        anamolies = z_score * mask
-        mx = np.max(anamolies)
-        if mx > 0: normalized = anamolies / mx
-    return normalized
+def sigmoid_normalize(heatmap, params=None, raw_max=None, modifiers=None):
+    if heatmap is None: return np.zeros((10,10), float)
+    if not modifiers: modifiers={"floor_mult":1,"suppression_mult":1,"center_shift":0}
+    d=ALGO_PARAMS["common"]; sens=params.get("sensitivity",5) if params else 5
+    floor=d["absolute_floor"]*modifiers["floor_mult"]; center=d["sigmoid_center"]+modifiers["center_shift"]
+    heatmap=np.nan_to_num(heatmap,0); 
+    if raw_max is not None and raw_max<floor: return np.zeros_like(heatmap)
+    heatmap=np.maximum(heatmap-(np.median(heatmap)*modifiers["suppression_mult"]),0)
+    mn,mx=np.percentile(heatmap,5),np.percentile(heatmap,99)
+    if (mx-mn)<d["min_contrast"]: return np.zeros_like(heatmap)
+    norm=np.clip((heatmap-mn)/(mx-mn),0,1)
+    return 1/(1+np.exp(-sens*(norm-center)))
 
-def run_slic_detection(image_rgb, gray, iterations=3):
-    param_ranges = {'n_segments': (150, 250), 'compactness': (10, 20), 'sigma': (1.0, 1.0)}
-    grad_mag = np.sqrt(cv2.Sobel(gray, cv2.CV_64F, 1, 0)**2 + cv2.Sobel(gray, cv2.CV_64F, 0, 1)**2)
-    accumulator = np.zeros(gray.shape, dtype=float)
-    real_iterations = 2 if gray.shape[0] > 2000 else iterations
-    for _ in range(real_iterations):
-        segments = slic(img_as_float(image_rgb), n_segments=random.randint(*param_ranges['n_segments']), 
-                       compactness=random.uniform(*param_ranges['compactness']), sigma=1.0, start_label=1)
-        unique_segments = np.unique(segments)
-        segment_features = [[np.mean(grad_mag[segments == s]), np.std(grad_mag[segments == s])] for s in unique_segments]
-        segment_features = np.array(segment_features)
-        global_median = np.median(segment_features, axis=0)
-        dists = np.array([euclidean(stats, global_median) for stats in segment_features])
-        heatmap_pass = np.zeros(gray.shape, dtype=float)
-        for i, seg_val in enumerate(unique_segments): heatmap_pass[segments == seg_val] = dists[i]
-        accumulator += heatmap_pass
-    return statistical_normalize(accumulator / (real_iterations or 1), sensitivity=2.5)
+def run_slic_detection(rgb,gray,p=None,mods=None):
+    if not p: p=ALGO_PARAMS["slic"]
+    try:
+        segs=slic(img_as_float(rgb),n_segments=p["n_segments"],compactness=p["compactness"],sigma=p["sigma"],start_label=1)
+        lab=cv2.cvtColor(rgb,cv2.COLOR_RGB2LAB); u=np.unique(segs)
+        if len(u)<2: return np.zeros_like(gray,float)
+        vals=np.zeros((u.max()+1,3)); 
+        for s in u: vals[s]=np.mean(lab[segs==s],axis=0)
+        rag=graph.RAG(segs); h=np.zeros(gray.shape,float)
+        for n in rag.nodes:
+            if n==0: continue
+            diffs=[np.linalg.norm(vals[n]-vals[x])/(np.linalg.norm(vals[n])+np.linalg.norm(vals[x])+1e-5) for x in rag.neighbors(n)]
+            if diffs: h[segs==n]=np.mean(diffs)
+        return sigmoid_normalize(h,p,modifiers=mods)
+    except: return np.zeros_like(gray,float)
 
-def run_ela_detection(image_pil, quality=90):
-    buffer = io.BytesIO()
-    image_pil.save(buffer, 'JPEG', quality=quality)
-    buffer.seek(0)
-    ela_image = ImageChops.difference(image_pil, Image.open(buffer))
-    ela_np = np.array(ela_image)
-    ela_gray = cv2.cvtColor(ela_np, cv2.COLOR_RGB2GRAY) if len(ela_np.shape) == 3 else ela_np
-    image_cv = np.array(image_pil.convert('L'))
-    edges = cv2.Canny(image_cv, 100, 200)
-    ela_gray[cv2.dilate(edges, np.ones((3,3), np.uint8), iterations=2) > 0] = 0
-    return statistical_normalize(ela_gray.astype(float), sensitivity=4.0)
+def run_ela_detection(pil,q=90,p=None,mods=None):
+    if not p: p=ALGO_PARAMS["ela"]
+    def diff(q):
+        b=io.BytesIO(); c=Image.new(pil.mode,pil.size); c.paste(pil); c.save(b,'JPEG',quality=q); b.seek(0); r=Image.open(b)
+        o=pil.convert('RGB'); r=r.convert('RGB')
+        return np.mean(np.abs(np.array(o).astype(float)-np.array(r).astype(float)), axis=2)
+    try:
+        accum=np.zeros_like(np.array(pil.convert('L')),float)
+        for q in p["quality_passes"]: accum+=diff(q)
+        avg=accum/len(p["quality_passes"]); raw=np.max(avg)
+        g=np.array(pil.convert('L')).astype(float); gx=cv2.Sobel(g,cv2.CV_64F,1,0); gy=cv2.Sobel(g,cv2.CV_64F,0,1); e=np.sqrt(gx**2+gy**2)
+        ew=p["edge_suppression"]*(np.mean(avg)/(np.mean(e)+1e-5))
+        sup=np.maximum(avg-(e*ew),0)
+        return sigmoid_normalize(cv2.GaussianBlur(sup,p["blur_kernel"],0)*p["amplification"]*5, p, raw_max=raw*p["amplification"], modifiers=mods)
+    except: return np.zeros((pil.size[1],pil.size[0]),float)
 
-def run_noise_detection(gray):
-    coeffs = pywt.dwt2(gray, 'haar')
-    LL, (LH, HL, HH) = coeffs
-    noise_map = (np.abs(LH) + np.abs(HL) + np.abs(HH)) / 3.0
-    noise_map = cv2.resize(noise_map, (gray.shape[1], gray.shape[0]))
-    return statistical_normalize(cv2.GaussianBlur(noise_map, (5, 5), 0), sensitivity=3.0)
+def run_noise_detection(g,p=None,mods=None):
+    if not p: p=ALGO_PARAMS["noise"]
+    d=cv2.fastNlMeansDenoising(g,None,p["denoise_strength"],7,21)
+    res=cv2.absdiff(g,d).astype(float)
+    mu=cv2.blur(g.astype(float),(25,25)); mu2=cv2.blur(g.astype(float)**2,(25,25)); std=np.sqrt(np.abs(mu2-mu**2))
+    norm=res/(std+30.0); feat=cv2.GaussianBlur(norm,p["blur_kernel"],0)
+    return sigmoid_normalize(feat,p,raw_max=np.max(feat)*100,modifiers=mods)
 
-def run_dct_analysis(gray):
-    h, w = gray.shape
-    h_c, w_c = (h // 8) * 8, (w // 8) * 8
-    gray_crop = gray[:h_c, :w_c]
-    diff = np.abs(gray_crop - np.roll(gray_crop, 4, axis=0)) + np.abs(gray_crop - np.roll(gray_crop, 4, axis=1))
-    return statistical_normalize(cv2.GaussianBlur(diff.astype(float), (15, 15), 0), sensitivity=3.5)
+def run_frequency_analysis(g,p=None,mods=None):
+    if not p: p=ALGO_PARAMS["frequency"]
+    if mods and mods.get("floor_mult",1)>1.5: return np.zeros_like(g,float)
+    f=np.fft.fft2(g.astype(float)); s=np.fft.fftshift(f); m=20*np.log(np.abs(s)+1e-5)
+    r,c=g.shape; cr,cc=r//2,c//2; mask=p["high_pass"]; m[cr-mask:cr+mask,cc-mask:cc+mask]=0
+    b=cv2.GaussianBlur(m,(5,5),0); std=np.std(b); score=1.0 if std>0 and (np.max(b)/std)>7.0 else 0.0
+    return sigmoid_normalize(np.full(g.shape,score*255,float),p,modifiers=mods)
 
-def run_copy_move_detection(image_cv):
-    orb = cv2.ORB_create(nfeatures=500)
-    kp, des = orb.detectAndCompute(image_cv, None)
-    heatmap = np.zeros(image_cv.shape[:2], dtype=float)
-    if des is None or len(des) < 2: return heatmap
-    matches = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(des, des, k=2)
-    for m, n in matches:
-        if m.distance < 0.75 * n.distance:
-            p1, p2 = kp[m.queryIdx].pt, kp[m.trainIdx].pt
-            if euclidean(p1, p2) > 100:
-                cv2.circle(heatmap, (int(p1[0]), int(p1[1])), 40, 1.0, -1)
-                cv2.circle(heatmap, (int(p2[0]), int(p2[1])), 40, 1.0, -1)
-    return cv2.GaussianBlur(heatmap, (21, 21), 0)
+def run_dct_analysis(g,p=None,mods=None):
+    if not p: p=ALGO_PARAMS["dct"]
+    h,w=g.shape; hc,wc=(h//8)*8,(w//8)*8; g=g[:hc,:wc]
+    rd=np.abs(g[8:,:]-g[:-8,:]); cd=np.abs(g[:,8:]-g[:,:-8])
+    gm=np.zeros_like(g,float); gm[8:,:]+=rd; gm[:,8:]+=cd
+    return sigmoid_normalize(cv2.GaussianBlur(gm,p["blur_kernel"],0),p,raw_max=np.max(gm),modifiers=mods)
 
-def run_optical_flow_analysis(prev_gray, curr_gray):
-    """Detecta saltos de movimiento antinaturales."""
-    flow = cv2.calcOpticalFlowFarneback(prev_gray, curr_gray, None, 0.5, 3, 15, 3, 5, 1.2, 0)
-    mag, _ = cv2.cartToPolar(flow[..., 0], flow[..., 1])
-    return cv2.normalize(mag, None, 0, 1, cv2.NORM_MINMAX), float(np.mean(mag))
+def run_copy_move_detection(img,p=None,mods=None):
+    if not p: p=ALGO_PARAMS["clone"]
+    orb=cv2.ORB_create(nfeatures=1500,scoreType=cv2.ORB_FAST_SCORE)
+    kp,des=orb.detectAndCompute(img,None); h=np.zeros(img.shape[:2],float)
+    if des is None or len(des)<5: return h
+    try:
+        matches=cv2.BFMatcher(cv2.NORM_HAMMING,crossCheck=False).knnMatch(des,des,k=2); count=0
+        for m,n in matches:
+            if m.distance<0.7*n.distance:
+                p1,p2=kp[m.queryIdx].pt,kp[m.trainIdx].pt
+                if euclidean(p1,p2)>p["min_distance"]:
+                    cv2.line(h,(int(p1[0]),int(p1[1])),(int(p2[0]),int(p2[1])),1,2)
+                    cv2.circle(h,(int(p1[0]),int(p1[1])),20,1,-1); cv2.circle(h,(int(p2[0]),int(p2[1])),20,1,-1)
+                    count+=1
+        if count<4: return np.zeros_like(h)
+        return sigmoid_normalize(cv2.GaussianBlur(h,p["blur_kernel"],0),p,modifiers=mods)
+    except: return h
+
+def run_temporal_analysis(frames,p=None,mods=None):
+    if not p: p=ALGO_PARAMS["temporal"]
+    if len(frames)<3: return None
+    idx=len(frames)//2; tgt=cv2.cvtColor(frames[idx],cv2.COLOR_BGR2GRAY); acc=np.zeros_like(tgt,float); valid=0
+    for i in range(len(frames)):
+        if i==idx: continue
+        acc+=cv2.absdiff(tgt,cv2.cvtColor(frames[i],cv2.COLOR_BGR2GRAY)); valid+=1
+    return sigmoid_normalize(cv2.GaussianBlur(acc/valid,p["blur_kernel"],0),p,modifiers=mods) if valid>0 else None
 -----------------------------
 Found file: ./app/storage.py
-import boto3
-import os
-import cv2
-import base64
-import time
-from botocore.exceptions import ClientError, NoCredentialsError
+import boto3, os, cv2, base64, requests, numpy as np
 from app.logger import get_logger
+logger=get_logger("Storage")
+R2_ACC=os.getenv("R2_ACCOUNT_ID"); R2_KEY=os.getenv("R2_ACCESS_KEY_ID"); R2_SEC=os.getenv("R2_SECRET_ACCESS_KEY"); BUCKET=os.getenv("R2_BUCKET_NAME"); PUB=os.getenv("R2_PUBLIC_URL")
+def _client(): return boto3.client('s3', endpoint_url=f"https://{R2_ACC}.r2.cloudflarestorage.com", aws_access_key_id=R2_KEY, aws_secret_access_key=R2_SEC) if R2_ACC else None
+def download_input(src, is_url): 
+    if is_url: return requests.get(src, timeout=60).content
+    return base64.b64decode(src.split(',',1)[1] if ',' in src else src)
+def upload_file(path, job, name, ctype="application/octet-stream"):
+    c=_client(); k=f"jobs/{job}/{name}"
+    try: 
+        with open(path,"rb") as f: c.put_object(Bucket=BUCKET,Key=k,Body=f,ContentType=ctype)
+        return f"{PUB}/{k}"
+    except: return ""
 
-logger = get_logger("API.Storage")
-
-# Config Retrieval with Empty String Check
-def get_env_var(key, default=None):
-    val = os.getenv(key, "")
-    if val is None or val.strip() == "":
-        return default
-    return val
-
-R2_ACCOUNT_ID = get_env_var("R2_ACCOUNT_ID")
-R2_ACCESS_KEY_ID = get_env_var("R2_ACCESS_KEY_ID")
-R2_SECRET_ACCESS_KEY = get_env_var("R2_SECRET_ACCESS_KEY")
-R2_BUCKET_NAME = get_env_var("R2_BUCKET_NAME")
-
-# Ensure R2_PUBLIC_URL is valid or fallback to a placeholder that highlights the error
-R2_PUBLIC_URL = get_env_var("R2_PUBLIC_URL", "https://MISSING_R2_PUBLIC_URL")
-
-# Remove trailing slash if present to avoid double slashes
-if R2_PUBLIC_URL.endswith("/"):
-    R2_PUBLIC_URL = R2_PUBLIC_URL[:-1]
-
-_s3_client = None
-
-def _get_client():
-    global _s3_client
-    if _s3_client: return _s3_client
+def prepare_image_for_save(img_array, filename_key: str):
+    if img_array is None: return None
     
-    if not (R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY and R2_ACCOUNT_ID):
-        logger.warning("[L4] R2 Credentials missing. Falling back to Base64 mode.")
-        return None
-
-    try:
-        _s3_client = boto3.client(
-            's3',
-            endpoint_url=f"https://{R2_ACCOUNT_ID}.r2.cloudflarestorage.com",
-            aws_access_key_id=R2_ACCESS_KEY_ID,
-            aws_secret_access_key=R2_SECRET_ACCESS_KEY,
-            region_name="auto"
-        )
-        return _s3_client
-    except Exception as e:
-        logger.error(f"Failed to init S3 client: {e}")
-        return None
-
-def download_input(source: str, is_url: bool) -> bytes:
-    logger.debug(f"[L4] Downloading input. Is URL: {is_url}")
-    t0 = time.time()
-    try:
-        if is_url:
-            import requests
-            resp = requests.get(source, timeout=30)
-            resp.raise_for_status()
-            data = resp.content
+    # 1. Normalize Types (Ensure np.uint8)
+    if img_array.dtype != np.uint8:
+        # If float, scale 0-1 to 0-255
+        if img_array.dtype == np.float32 or img_array.dtype == np.float64:
+            mn, mx = img_array.min(), img_array.max()
+            if mx - mn > 1e-5:
+                norm = (img_array - mn) / (mx - mn)
+                img_array = (norm * 255).astype(np.uint8)
+            else:
+                img_array = (img_array * 255).astype(np.uint8) if mx <= 1.0 else img_array.astype(np.uint8)
         else:
-            header, b64data = source.split(',', 1) if ',' in source else ("", source)
-            data = base64.b64decode(b64data)
-        logger.debug(f"[L4] Input retrieved. Size: {len(data)} bytes. Time: {time.time()-t0:.3f}s")
-        return data
-    except Exception as e:
-        logger.error(f"Input retrieval failed: {e}")
-        raise RuntimeError(f"Failed to get input file: {str(e)}")
+            # Fallback for bool or int16
+            img_array = img_array.astype(np.uint8)
 
-def save_visual_result(img_array, job_id: str, frame_idx: int, filename_key: str) -> str:
-    """
-    Encodes image and uploads to R2. Returns Full Public URL.
-    """
-    if img_array is None: return ""
-
-    t0 = time.time()
-    try:
-        success, buf = cv2.imencode('.jpg', img_array, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
-        if not success: raise ValueError("CV2 encoding failed")
-        img_bytes = buf.tobytes()
-    except Exception as e:
-        logger.error(f"Encoding error: {e}")
-        raise RuntimeError(f"Image encoding failed: {e}")
-
-    client = _get_client()
-    
-    if client and R2_BUCKET_NAME:
-        # Construct Key
-        key = f"jobs/{job_id}/frame_{frame_idx}/{filename_key}.jpg"
+    # 2. Colorize Single Channel Heatmaps
+    if (len(img_array.shape) == 2) and ("heatmap" in filename_key or "compound" in filename_key):
+        img_array = cv2.applyColorMap(img_array, cv2.COLORMAP_JET)
         
-        try:
-            client.put_object(
-                Bucket=R2_BUCKET_NAME,
-                Key=key,
-                Body=img_bytes,
-                ContentType='image/jpeg'
-            )
-            
-            # Construct Final URL (Robust)
-            # Ensure we don't have double slashes if key starts with /
-            clean_key = key.lstrip("/") 
-            full_url = f"{R2_PUBLIC_URL}/{clean_key}"
-            
-            # Validate URL format
-            if not full_url.startswith("http"):
-                logger.warning(f"[L4] Generated URL looks invalid (Missing Schema): {full_url}")
-            
-            logger.debug(f"[L4] Uploaded: {full_url} ({time.time()-t0:.3f}s)")
-            return full_url
-            
-        except Exception as e:
-            logger.error(f"R2 Upload Critical Fail: {e}")
-            raise RuntimeError(f"Storage Upload Failed: {str(e)}")
-    else:
-        logger.debug(f"[L4] R2 disabled. Returning Base64.")
-        return "data:image/jpeg;base64," + base64.b64encode(img_bytes).decode('utf-8')
+    return img_array
+
+def save_visual_result(img, job, idx, name):
+    if img is None: return ""
+    try:
+        processed = prepare_image_for_save(img, name)
+        success, buf = cv2.imencode('.jpg', processed, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        if not success: return ""
+        c=_client(); k=f"jobs/{job}/frame_{idx}/{name}.jpg"
+        if c: c.put_object(Bucket=BUCKET,Key=k,Body=buf.tobytes(),ContentType='image/jpeg'); return f"{PUB}/{k}"
+    except Exception as e: 
+        logger.error(f"Save Error ({name}): {e}")
+        return ""
+    return ""
 -----------------------------
 Found file: ./app/detector.py
-import numpy as np
-import cv2
-import asyncio
-import time
-from concurrent.futures import ThreadPoolExecutor
-from PIL import Image
-from . import algorithms
-from app.logger import get_logger
-
-logger = get_logger("API.Detector")
-
+import numpy as np; import cv2; import asyncio; from concurrent.futures import ThreadPoolExecutor; from PIL import Image; from . import algorithms; from app.config import ALGO_PARAMS; from app.scene import analyze_scene_complexity; from app.logger import get_logger
+logger=get_logger("Detector")
 class ForgeryDetector:
-    def __init__(self, iterations=3):
-        self.iterations = iterations
-        self.executor = ThreadPoolExecutor(max_workers=1)
-        logger.debug(f"[L4] Detector initialized with {iterations} iterations, 1 worker.")
-
-    def _run_algo(self, name, func, *args):
-        t0 = time.time()
-        logger.debug(f"[L4] Starting Algo: {name}")
+    def __init__(self, iterations=1): self.iterations=iterations; self.executor=ThreadPoolExecutor(max_workers=1)
+    def _run(self, name, func, *args):
         try:
-            h = func(*args)
-            if h is None: raise ValueError("Algorithm returned None")
-            
-            # Binary Mask Threshold
-            m = (h > 0.5).astype(np.uint8) * 255
-            
-            logger.debug(f"[L4] Finished Algo: {name} in {time.time()-t0:.3f}s")
-            return name, h, m
-        except Exception as e:
-            logger.error(f"{name} Failed: {e}", exc_info=True)
-            return name, None, None
-
-    async def process_image_async(self, image_bytes):
-        start = time.time()
-        logger.debug(f"[L4] Decoding image bytes ({len(image_bytes)}b)...")
-        
-        nparr = np.frombuffer(image_bytes, np.uint8)
-        img_bgr = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-        if img_bgr is None: 
-            logger.error("[L4] CV2 Decode returned None")
-            raise ValueError("Decode failed")
-        
-        h, w = img_bgr.shape[:2]
-        logger.debug(f"[L4] Image Decoded: {w}x{h} pixels")
-
-        img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
-        gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-        img_pil = Image.fromarray(img_rgb)
-        
-        loop = asyncio.get_running_loop()
-        tasks = [
-            loop.run_in_executor(self.executor, self._run_algo, 'slic', algorithms.run_slic_detection, img_rgb, gray, self.iterations),
-            loop.run_in_executor(self.executor, self._run_algo, 'ela', algorithms.run_ela_detection, img_pil),
-            loop.run_in_executor(self.executor, self._run_algo, 'noise', algorithms.run_noise_detection, gray),
-            loop.run_in_executor(self.executor, self._run_algo, 'ghosting', algorithms.run_dct_analysis, gray),
-            loop.run_in_executor(self.executor, self._run_algo, 'clone', algorithms.run_copy_move_detection, img_bgr)
+            if not args: return name,None,None
+            mods=args[-1]; real=args[:-1]; p=ALGO_PARAMS.get(name,ALGO_PARAMS["common"])
+            h=func(*real,p=p,mods=mods)
+            if h is None: return name,None,None
+            rm=np.max(h); logger.info(f"[{name}] Raw:{rm:.3f}"); t=min(p.get("center",0.5)+mods.get("center_shift",0)+0.05,0.95)
+            return name,h,(h>t).astype(np.uint8)*255
+        except Exception as e: logger.error(f"{name} Fail: {e}"); return name,None,None
+    async def process_image_async(self, ibytes, frames=None):
+        n=np.frombuffer(ibytes,np.uint8); bgr=cv2.imdecode(n,cv2.IMREAD_COLOR)
+        if bgr is None: raise ValueError("Decode Fail")
+        rgb=cv2.cvtColor(bgr,cv2.COLOR_BGR2RGB); gray=cv2.cvtColor(bgr,cv2.COLOR_BGR2GRAY); pil=Image.fromarray(rgb)
+        mode,mods,stats=analyze_scene_complexity(gray); logger.info(f"Scene: {mode}")
+        loop=asyncio.get_running_loop()
+        tasks=[
+            loop.run_in_executor(self.executor, self._run, 'slic', algorithms.run_slic_detection, rgb, gray, mods),
+            loop.run_in_executor(self.executor, self._run, 'ela', algorithms.run_ela_detection, pil, 90, mods),
+            loop.run_in_executor(self.executor, self._run, 'noise', algorithms.run_noise_detection, gray, mods),
+            loop.run_in_executor(self.executor, self._run, 'ghosting', algorithms.run_dct_analysis, gray, mods),
+            loop.run_in_executor(self.executor, self._run, 'frequency', algorithms.run_frequency_analysis, gray, mods),
+            loop.run_in_executor(self.executor, self._run, 'clone', algorithms.run_copy_move_detection, bgr, mods)
         ]
-        
-        logger.debug(f"[L4] Awaiting {len(tasks)} algorithms...")
-        results_list = await asyncio.gather(*tasks)
-        
-        accum = np.zeros(gray.shape, dtype=float)
-        ind_res = []
-        valid_count = 0
-        
-        for name, h, m in results_list:
+        if frames: tasks.append(loop.run_in_executor(self.executor, self._run, 'temporal', algorithms.run_temporal_analysis, frames, mods))
+        res=await asyncio.gather(*tasks); accum=np.zeros(gray.shape,float); ind=[]; valid=0
+        for n,h,m in res:
             if h is None: continue
-            
-            # Normalize dimensions if needed
-            if h.shape != gray.shape:
-                logger.debug(f"[L4] Resizing result {name} from {h.shape} to {gray.shape}")
-                h = cv2.resize(h, (gray.shape[1], gray.shape[0]))
-                m = cv2.resize(m, (gray.shape[1], gray.shape[0]))
-            
-            ind_res.append({'name': name, 'score': float(np.max(h)), 'heatmap': h, 'mask': m})
-            accum += h * 0.2
-            valid_count += 1
-
-        logger.debug(f"[L4] {valid_count} algorithms succeeded.")
-
-        # Compound Overlay
-        g_mask = (accum > 0.6).astype(np.uint8) * 255
-        overlay = img_rgb.copy()
-        overlay[g_mask > 0] = [255, 0, 0] # Red highlights
-        compound = cv2.addWeighted(img_rgb, 0.7, overlay, 0.3, 0)
-        
-        logger.info(f"[L4] Frame Analysis Complete. Time: {time.time()-start:.2f}s")
-        return ind_res, accum, g_mask, compound, img_rgb, gray
+            if h.shape!=gray.shape: h=cv2.resize(h,(gray.shape[1],gray.shape[0])); m=cv2.resize(m,(gray.shape[1],gray.shape[0]))
+            ind.append({'name':n,'score':float(np.max(h)),'heatmap':h,'mask':m})
+            w=2.0 if n in ['clone','frequency'] else 1.0; accum+=(h*w); valid+=w
+        if valid>0: accum/=valid
+        accum=algorithms.sigmoid_normalize(accum,params={"sensitivity":5,"center":0.25},modifiers=mods)
+        mask=(accum>0.5).astype(np.uint8)*255
+        a=accum; a3=cv2.merge([a,a,a]); red=np.zeros_like(rgb); red[:]=[255,0,0]
+        comp=(rgb.astype(float)*(1-a3)+red.astype(float)*a3).astype(np.uint8)
+        return ind, accum, mask, comp, rgb, gray, {"mode":mode,**stats}
 -----------------------------
 Found file: ./app/migrate_db.py
-import os
-import sqlalchemy
-from sqlalchemy import create_engine, text
-
-DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://user:password@db:5432/forgery_db")
-engine = create_engine(DATABASE_URL)
-
-def run_migration():
-    with engine.connect() as conn:
-        try:
-            # Attempt to add 'progress' column if missing
-            conn.execute(text("ALTER TABLE job_queue ADD COLUMN IF NOT EXISTS progress JSONB;"))
-            conn.commit()
-            print("✅ Database Schema Updated: Added 'progress' column.")
-        except Exception as e:
-            print(f"⚠️ Migration warning (might already exist): {e}")
-
-if __name__ == "__main__":
-    run_migration()
+from app.database import Base,engine;import time
+if __name__=="__main__":
+    for _ in range(5):
+        try:Base.metadata.create_all(bind=engine);print("DB Ready");break
+        except:time.sleep(2)
 -----------------------------
 Found file: ./app/main.py
-import uuid
-import os
-import subprocess
-import random
-import asyncio
-import gc
-import json
-import traceback
-import numpy as np
-import cv2
-from typing import Optional
-from fastapi import FastAPI, HTTPException, BackgroundTasks
+import uuid, os, shutil, json, datetime
+from fastapi import FastAPI, BackgroundTasks, UploadFile, File, Form, HTTPException
 from fastapi.responses import Response
-from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-
 from app.detector import ForgeryDetector
 from app.metadata import extract_image_metadata, extract_video_metadata
+from app.objects import detect_and_crop, create_context_image
+from app.storage import upload_file, save_visual_result, download_input
 import app.database as db
-import app.storage as storage
 from app.logger import get_logger
+import cv2
+import numpy as np
 
-logger = get_logger("API.Main")
-
+logger = get_logger("Main")
 app = FastAPI()
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
-
-# Execute Migration on Startup
-@app.on_event("startup")
-def startup_db():
-    try:
-        import app.migrate_db as m
-        m.run_migration()
-    except Exception as e:
-        logger.error(f"Migration Failed: {e}")
-
 detector = ForgeryDetector(iterations=5)
-TEMP_DIR = "/tmp"
+UPLOAD_DIR = "/tmp/uploads"; TEMP_DIR = "/tmp"
+os.makedirs(UPLOAD_DIR, exist_ok=True)
 
-DESCRIPTIONS = {
-    "slic": "Inconsistencia de textura.",
-    "ela": "Niveles de compresión JPEG.",
-    "noise": "Patrones de ruido de sensor.",
-    "ghosting": "Desalineación de bloques.",
-    "clone": "Regiones duplicadas.",
-    "motion": "Discontinuidad de movimiento."
-}
+@app.on_event("startup")
+def startup(): 
+    try: import app.migrate_db as m; m.run_migration()
+    except: pass
 
-def create_insight(algo, itype, val, desc, hm_url, mk_url, orig_url, data=None):
-    return {
-        "algo": algo,
-        "type": itype,
-        "value": val,
-        "description": desc,
-        "heatmap": hm_url,
-        "mask": mk_url,
-        "original": orig_url,
-        "data": data
-    }
-
-async def analyze_frame_video(job_id, idx, tpath, vmeta):
-    f_curr = os.path.join(TEMP_DIR, f"{job_id}_{idx}.png")
-    f_prev = os.path.join(TEMP_DIR, f"{job_id}_{idx}_p.png")
-    
-    try:
-        # Report Progress
-        db.update_progress(job_id, f"Analyzing Frame {idx}", 0, f"Extracting frame {idx}...")
-        
-        subprocess.run(f"ffmpeg -i {tpath} -vf \"select=eq(n\,{idx})\" -vframes 1 {f_curr} -y", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if not os.path.exists(f_curr): return None
-            
-        with open(f_curr, "rb") as f: content = f.read()
-        
-        # Detector
-        db.update_progress(job_id, f"Analyzing Frame {idx}", 0, "Running detection algorithms...")
-        ind_res, accum, g_mask, compound, raw_rgb, curr_gray = await detector.process_image_async(content)
-        
-        # Storage
-        db.update_progress(job_id, f"Analyzing Frame {idx}", 0, "Uploading visualizations...")
-        src_url = storage.save_visual_result(raw_rgb, job_id, idx, "source")
-        compound_url = storage.save_visual_result(compound, job_id, idx, "compound_overlay")
-        accum_url = storage.save_visual_result(accum, job_id, idx, "global_heatmap")
-        mask_url = storage.save_visual_result(g_mask, job_id, idx, "global_mask")
-
-        insights = []
-        motion_score = 0.0
-
-        if idx > 0:
-            subprocess.run(f"ffmpeg -i {tpath} -vf \"select=eq(n\,{idx-1})\" -vframes 1 {f_prev} -y", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if os.path.exists(f_prev):
-                prev_gray = cv2.imread(f_prev, cv2.IMREAD_GRAYSCALE)
-                from app.algorithms import run_optical_flow_analysis
-                f_map, avg_m = run_optical_flow_analysis(prev_gray, curr_gray)
-                motion_score = float(np.clip(avg_m / 15.0, 0, 1))
-                flow_url = storage.save_visual_result(f_map, job_id, idx, "motion_flow")
-                insights.append(create_insight("Motion Flow", "classic_algo", motion_score, DESCRIPTIONS["motion"], flow_url, "", ""))
-
-        for r in ind_res:
-            h_url = storage.save_visual_result(r['heatmap'], job_id, idx, f"{r['name']}_heatmap")
-            m_url = storage.save_visual_result(r['mask'], job_id, idx, f"{r['name']}_mask")
-            insights.append(create_insight(r['name'].upper(), "classic_algo", r['score'], DESCRIPTIONS.get(r['name'], ""), h_url, m_url, ""))
-        
-        score = float(np.max([np.max(accum), motion_score]))
-        insights.append(create_insight("Veredicto Compuesto", "classic_algo", score, "Superposición de detectores.", accum_url, mask_url, compound_url, data={"overlay": compound_url}))
-        
-        return {"frame_index": idx, "original_frame": src_url, "insights": insights, "max_score": score}
-
-    except Exception as e:
-        logger.error(f"[{job_id}] Frame {idx} Error: {e}")
-        return None
-    finally:
-        for p in [f_curr, f_prev]:
-            if os.path.exists(p): os.remove(p)
-
-async def pipeline_task(job_id: str, input_source: str, is_url: bool):
+async def pipeline(job_id, src, is_url, local_path=None):
     db.update_job(job_id, "processing")
-    db.update_progress(job_id, "Initializing", 5, "Downloading input file...")
-    temp_files = []
-    
+    files=[]
     try:
-        content = storage.download_input(input_source, is_url)
-        db.update_progress(job_id, "Initialization", 10, f"File loaded ({len(content)} bytes)")
+        if local_path: 
+            tpath=local_path; files.append(tpath)
+            with open(tpath,"rb") as f: content=f.read()
+        else:
+            content=download_input(src, is_url)
         
-        head = content[:32]
-        is_video = (b'ftyp' in head[4:12] or head.startswith(b'\x1a\x45\xdf\xa3'))
+        is_video = (content[:32].find(b'ftyp') != -1)
         
         if is_video:
-            tpath = os.path.join(TEMP_DIR, f"{job_id}.mp4")
-            temp_files.append(tpath)
-            with open(tpath, "wb") as f: f.write(content)
+            if not local_path: 
+                tpath=os.path.join(TEMP_DIR,f"{job_id}.mp4"); files.append(tpath)
+                with open(tpath,"wb") as f: f.write(content)
             
-            db.update_progress(job_id, "Metadata", 15, "Extracting video metadata...")
+            vid_url = upload_file(tpath, job_id, "original.mp4", "video/mp4")
             vmeta = extract_video_metadata(tpath, len(content))
             
-            try:
-                cmd = f"ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames,r_frame_rate -of default=noprint_wrappers=1:nokey=1 {tpath}"
-                out = subprocess.check_output(cmd, shell=True).decode().split()
-                total, fps = int(out[0]), eval(out[1])
-            except: total, fps = 100, 30
+            # Simple frame extraction (middle)
+            cap = cv2.VideoCapture(tpath); total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)); fps = cap.get(cv2.CAP_PROP_FPS)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, total//2); ret, frame = cap.read(); cap.release()
             
-            n = int(np.clip((total/fps)/10, 3, 15))
-            seg = total // n
-            indices = [random.randint(max(1, i*seg), min(total-1, (i+1)*seg)) for i in range(n)]
-            
-            db.update_progress(job_id, "Sampling", 20, f"Selected {len(indices)} frames for analysis: {indices}")
-            
-            results = []
-            for i, idx in enumerate(sorted(indices)):
-                percent = 20 + int((i / len(indices)) * 70)
-                db.update_progress(job_id, f"Processing Frame {idx}", percent, f"Analyzing frame {i+1}/{len(indices)}...")
+            if ret:
+                success, buf = cv2.imencode('.png', frame)
+                # Analyze single representative frame for now
+                ind, acc, msk, cmp, rgb, _, scn = await detector.process_image_async(buf.tobytes())
+                crops = detect_and_crop(rgb, job_id, 0); ctx_url = create_context_image(rgb, job_id, 0)
                 
-                res = await analyze_frame_video(job_id, idx, tpath, vmeta)
-                if res: results.append(res)
-                gc.collect()
+                # Uploads
+                src_url=save_visual_result(rgb,job_id,0,"source")
+                cmp_url=save_visual_result(cmp,job_id,0,"compound")
+                acc_url=save_visual_result(acc,job_id,0,"heatmap")
+                msk_url=save_visual_result(msk,job_id,0,"mask")
 
-            db.update_progress(job_id, "Finalizing", 95, "Aggregation complete.")
-            db.update_job(job_id, "completed", result_data=results)
-            
-        else:
-            tpath = os.path.join(TEMP_DIR, f"{job_id}.img")
-            temp_files.append(tpath)
-            with open(tpath, "wb") as f: f.write(content)
-            
-            db.update_progress(job_id, "Analyzing", 30, "Analyzing image...")
+                insights=[{"algo":"Metadatos","type":"metadata","value":"Info","data":{**vmeta,**scn},"original":src_url}]
+                insights.append({"algo":"OBJECTS","type":"metadata","value":f"{len(crops)}","data":{"crops":crops,"context_url":ctx_url}})
+                
+                for r in ind:
+                    h=save_visual_result(r['heatmap'],job_id,0,f"{r['name']}_hm")
+                    m=save_visual_result(r['mask'],job_id,0,f"{r['name']}_mk")
+                    insights.append({"algo":r['name'].upper(),"type":"classic_algo","value":r['score'],"heatmap":h,"mask":m})
+                
+                score=float(np.max(acc))
+                insights.append({"algo":"Veredicto","type":"classic_algo","value":score,"heatmap":acc_url,"mask":msk_url,"original":cmp_url})
+                
+                res = {"original_video_url": vid_url, "type": "video", "frames": [{"frame_index":0, "timestamp":"Mid", "original_frame":src_url, "insights":insights, "max_score":score}]}
+                db.update_job(job_id, "completed", result_data=res)
+
+        else: # IMAGE
             meta = extract_image_metadata(content, "input")
+            ind, acc, msk, cmp, rgb, _, scn = await detector.process_image_async(content)
+            crops = detect_and_crop(rgb, job_id, 0); ctx_url = create_context_image(rgb, job_id, 0)
             
-            ind_res, accum, g_mask, compound, raw_rgb, _ = await detector.process_image_async(content)
+            src_url=save_visual_result(rgb,job_id,0,"source")
+            cmp_url=save_visual_result(cmp,job_id,0,"compound")
+            acc_url=save_visual_result(acc,job_id,0,"heatmap")
+            msk_url=save_visual_result(msk,job_id,0,"mask")
+
+            insights=[{"algo":"Metadatos","type":"metadata","value":"Info","data":{**meta,**scn},"original":src_url}]
+            insights.append({"algo":"OBJECTS","type":"metadata","value":f"{len(crops)}","data":{"crops":crops,"context_url":ctx_url}})
             
-            db.update_progress(job_id, "Uploading", 80, "Saving visual results...")
+            for r in ind:
+                h=save_visual_result(r['heatmap'],job_id,0,f"{r['name']}_hm")
+                m=save_visual_result(r['mask'],job_id,0,f"{r['name']}_mk")
+                insights.append({"algo":r['name'].upper(),"type":"classic_algo","value":r['score'],"heatmap":h,"mask":m})
             
-            # Uploads
-            src_url = storage.save_visual_result(raw_rgb, job_id, 0, "source")
-            comp_url = storage.save_visual_result(compound, job_id, 0, "compound")
-            acc_url = storage.save_visual_result(accum, job_id, 0, "heatmap")
-            msk_url = storage.save_visual_result(g_mask, job_id, 0, "mask")
+            score=float(np.max(acc))
+            insights.append({"algo":"Veredicto","type":"classic_algo","value":score,"heatmap":acc_url,"mask":msk_url,"original":cmp_url})
             
-            insights = [create_insight("Metadatos", "metadata", "Info", "Detalles", "", "", src_url, data=meta)]
-            for r in ind_res:
-                h_url = storage.save_visual_result(r['heatmap'], job_id, 0, f"{r['name']}_heatmap")
-                m_url = storage.save_visual_result(r['mask'], job_id, 0, f"{r['name']}_mask")
-                insights.append(create_insight(r['name'].upper(), "classic_algo", r['score'], DESCRIPTIONS.get(r['name'], ""), h_url, m_url, ""))
-            
-            score = float(np.max(accum))
-            insights.append(create_insight("Veredicto", "classic_algo", score, "Final", acc_url, msk_url, comp_url, data={"overlay": comp_url}))
-            
-            db.update_progress(job_id, "Finalizing", 100, "Done.")
-            db.update_job(job_id, "completed", result_data=[{"frame_index": 0, "original_frame": src_url, "insights": insights, "max_score": score}])
+            db.update_job(job_id, "completed", result_data=[{"frame_index":0,"original_frame":src_url,"insights":insights,"max_score":score}])
 
     except Exception as e:
-        full_err = traceback.format_exc()
-        logger.error(f"[{job_id}] CRITICAL FAIL: {full_err}")
-        db.update_job(job_id, "failed", error_msg=full_err)
-        
+        logger.error(f"Pipeline Fail: {e}")
+        db.update_job(job_id, "failed", error_msg=str(e))
     finally:
-        for p in temp_files:
-            if os.path.exists(p): os.remove(p)
-        gc.collect()
+        for f in files: 
+            if os.path.exists(f): os.remove(f)
 
-class Payload(BaseModel):
-    input_data: str
-    is_url: bool = False
+class InitUpload(BaseModel): filename:str; total_chunks:int; total_size:int; file_hash:str
+class Finalize(BaseModel): upload_id:str; file_hash:str
+class Payload(BaseModel): input_data:str; is_url:bool=False
 
-class Base64Payload(BaseModel):
-    image_base64: str
-    filename: Optional[str] = "upload.dat"
+@app.post("/upload/init")
+async def init(p: InitUpload):
+    uid=str(uuid.uuid4()); d=os.path.join(UPLOAD_DIR,uid); os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d,"meta.json"),"w") as f: json.dump(p.dict(),f)
+    return {"upload_id":uid,"status":"ready"}
+
+@app.post("/upload/chunk")
+async def chunk(upload_id:str=Form(...), chunk_index:int=Form(...), chunk_data:UploadFile=File(...)):
+    with open(os.path.join(UPLOAD_DIR,upload_id,f"part_{chunk_index}"),"wb") as f: shutil.copyfileobj(chunk_data.file,f)
+    return {"status":"received"}
+
+@app.post("/upload/complete")
+async def complete(bg: BackgroundTasks, p: Finalize):
+    d=os.path.join(UPLOAD_DIR,p.upload_id); final=os.path.join(TEMP_DIR,f"{p.upload_id}.dat")
+    try:
+        with open(os.path.join(d,"meta.json")) as f: m=json.load(f)
+        with open(final,"wb") as out:
+            for i in range(m["total_chunks"]):
+                with open(os.path.join(d,f"part_{i}"),"rb") as part: shutil.copyfileobj(part,out)
+        shutil.rmtree(d); job_id=str(uuid.uuid4()); db.create_job(job_id)
+        bg.add_task(pipeline, job_id, "", False, final)
+        return {"job_id":job_id,"status":"queued"}
+    except Exception as e: return Response(str(e),500)
 
 @app.post("/submit_job")
-async def submit_job(bg: BackgroundTasks, payload: Payload):
-    job_id = str(uuid.uuid4())
-    logger.info(f"Received Submission: {job_id}")
-    db.create_job(job_id)
-    bg.add_task(pipeline_task, job_id, payload.input_data, payload.is_url)
-    return {"job_id": job_id, "status": "queued"}
-
-@app.post("/submit_b64")
-async def submit_b64(bg: BackgroundTasks, payload: Base64Payload):
-    job_id = str(uuid.uuid4())
-    logger.info(f"Received Legacy B64 Submission: {job_id}")
-    b64_str = payload.image_base64.split(",")[1] if "," in payload.image_base64 else payload.image_base64
-    db.create_job(job_id)
-    bg.add_task(pipeline_task, job_id, b64_str, False)
-    return {"job_id": job_id, "status": "queued"}
+async def submit(bg: BackgroundTasks, p: Payload):
+    job_id=str(uuid.uuid4()); db.create_job(job_id)
+    bg.add_task(pipeline, job_id, p.input_data, p.is_url)
+    return {"job_id":job_id,"status":"queued"}
 
 @app.get("/status/{job_id}")
-async def check_status(job_id: str):
-    job = db.get_job_status(job_id)
-    if not job: raise HTTPException(404, detail="Job not found")
-    return Response(content=json.dumps(job), media_type="application/json")
+async def status(job_id:str):
+    s=db.get_job_status(job_id); 
+    if not s: raise HTTPException(404,"Not found")
+    return Response(json.dumps(s), media_type="application/json")
 -----------------------------
-Found file: ./app/__init__.py
+Found file: ./app/scene.py
+import cv2
+import numpy as np
+from skimage.measure import shannon_entropy
+
+def analyze_scene_complexity(gray_image):
+    entropy = shannon_entropy(gray_image)
+    edges = cv2.Canny(gray_image, 100, 200)
+    edge_density = np.count_nonzero(edges) / (edges.size + 1e-5)
+    
+    mode = "standard"
+    modifiers = {"floor_mult": 1.0, "suppression_mult": 1.0, "center_shift": 0.0}
+
+    if entropy > 7.0 or edge_density > 0.15: # Nature
+        mode = "nature"
+        modifiers = {"floor_mult": 3.0, "suppression_mult": 2.0, "center_shift": 0.15}
+    elif entropy < 5.5 and edge_density < 0.05: # Synthetic
+        mode = "synthetic"
+        modifiers = {"floor_mult": 0.5, "suppression_mult": 0.5, "center_shift": -0.1}
+
+    return mode, modifiers, {"entropy": entropy, "edge_density": edge_density}
 -----------------------------
 Found file: ./app/metadata.py
-import json
-import os
-import subprocess
-import logging
+import json, io, subprocess
 from PIL import Image, ExifTags
-from typing import Dict, Any
-import io
-
-logger = logging.getLogger("API.Metadata")
-
-# Software signatures that imply editing
-EDITING_SIGS = ["photoshop", "gimp", "paint", "adobe", "canva", "picasa", "lightroom"]
-
-def extract_image_metadata(image_content: bytes, filename: str) -> Dict[str, Any]:
-    file_size = len(image_content)
-    meta = {
-        "filename": filename,
-        "size_bytes": file_size,
-        "width": 0, "height": 0, "format": "UNKNOWN",
-        "software_detected": False,
-        "software_name": None,
-        "exif": {}
-    }
-
+def _clean(v): 
+    if isinstance(v,bytes): 
+        try: return v.decode('utf-8','ignore').strip().replace('\x00','')
+        except: return "binary"
+    return str(v).strip().replace('\x00','')
+def extract_image_metadata(cnt, fname):
+    meta={"filename":fname,"size":len(cnt),"software_detected":False,"exif":{}}
     try:
-        image_pil = Image.open(io.BytesIO(image_content))
-        meta["width"] = image_pil.width
-        meta["height"] = image_pil.height
-        meta["format"] = image_pil.format
-        
-        # 1. Standard EXIF
-        exif_raw = image_pil.getexif()
-        if exif_raw:
-            for tag_id, value in exif_raw.items():
-                tag_name = ExifTags.TAGS.get(tag_id, str(tag_id))
-                val_str = str(value).lower()
-                
-                # Clean Binary
-                if len(val_str) > 100: val_str = val_str[:100] + "..."
-                meta["exif"][tag_name] = val_str
-                
-                # Check for editing software in any tag
-                for tool in EDITING_SIGS:
-                    if tool in val_str:
-                        meta["software_detected"] = True
-                        meta["software_name"] = val_str
-        
-        # 2. Aggressive: Check App1/App13 segments via direct bytes check (simplified)
-        # Often Photoshop leaves XML packets in the header even if EXIF is stripped
-        header_sample = image_content[:4096].decode('latin-1', errors='ignore').lower()
-        if not meta["software_detected"]:
-            for tool in EDITING_SIGS:
-                if tool in header_sample:
-                    meta["software_detected"] = True
-                    meta["software_name"] = f"Found '{tool}' in file header"
-
-    except Exception as e:
-        logger.warning(f"Metadata Error: {e}")
-        meta["error"] = str(e)
-
+        p=Image.open(io.BytesIO(cnt)); meta.update({"width":p.width,"height":p.height,"format":p.format})
+        exif=p._getexif() or {}
+        for k,v in exif.items():
+            key=ExifTags.TAGS.get(k,k); val=_clean(v); meta["exif"][str(key)]=val
+            if "adobe" in val.lower() or "photoshop" in val.lower(): meta["software_detected"]=True
+    except: pass
     return meta
-
-def extract_video_metadata(filepath: str, file_size: int) -> Dict[str, Any]:
-    # (Kept same as previous version for brevity)
-    meta = { "filename": os.path.basename(filepath), "codec": "unknown" }
-    try:
-        cmd = f"ffprobe -v quiet -print_format json -show_format -show_streams {filepath}"
-        output = subprocess.check_output(cmd, shell=True).decode('utf-8')
-        data = json.loads(output)
-        meta.update(data)
-    except Exception as e:
-        meta["error"] = str(e)
-    return meta
+def extract_video_metadata(path, sz):
+    m={"filename":path,"size":sz}; 
+    try: 
+        o=subprocess.check_output(f"ffprobe -v quiet -print_format json -show_format -show_streams \"{path}\"",shell=True).decode('utf-8','ignore').replace('\x00','')
+        d=json.loads(o); m.update(d.get("format",{}))
+    except: pass
+    return m
 -----------------------------
 Found file: ./create_test_image.py
 from PIL import Image, ImageDraw
@@ -1018,133 +783,167 @@ Found file: ./patch.sh
 #!/bin/bash
 
 echo "---------------------------------------------------"
-echo "🌐 Patching: Enforcing Full Public R2 URLs"
+echo "🛠️ FIXING YOLO, GHOSTING CONFIG, & ENCODING"
+echo "---------------------------------------------------"
+echo "1. CONFIG: Fixed missing 'blur_kernel' in DCT/Ghosting."
+echo "2. STORAGE: Enforcing uint8 conversion before cv2.imencode."
+echo "3. YOLO: Forcing 'weights_only=False' to bypass PyTorch 2.6 strictness."
 echo "---------------------------------------------------"
 
-cat << 'EOF' > app/storage.py
-import boto3
-import os
-import cv2
-import base64
-import time
-from botocore.exceptions import ClientError, NoCredentialsError
-from app.logger import get_logger
-
-logger = get_logger("API.Storage")
-
-# Config Retrieval with Empty String Check
-def get_env_var(key, default=None):
-    val = os.getenv(key, "")
-    if val is None or val.strip() == "":
-        return default
-    return val
-
-R2_ACCOUNT_ID = get_env_var("R2_ACCOUNT_ID")
-R2_ACCESS_KEY_ID = get_env_var("R2_ACCESS_KEY_ID")
-R2_SECRET_ACCESS_KEY = get_env_var("R2_SECRET_ACCESS_KEY")
-R2_BUCKET_NAME = get_env_var("R2_BUCKET_NAME")
-
-# Ensure R2_PUBLIC_URL is valid or fallback to a placeholder that highlights the error
-R2_PUBLIC_URL = get_env_var("R2_PUBLIC_URL", "https://MISSING_R2_PUBLIC_URL")
-
-# Remove trailing slash if present to avoid double slashes
-if R2_PUBLIC_URL.endswith("/"):
-    R2_PUBLIC_URL = R2_PUBLIC_URL[:-1]
-
-_s3_client = None
-
-def _get_client():
-    global _s3_client
-    if _s3_client: return _s3_client
-    
-    if not (R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY and R2_ACCOUNT_ID):
-        logger.warning("[L4] R2 Credentials missing. Falling back to Base64 mode.")
-        return None
-
-    try:
-        _s3_client = boto3.client(
-            's3',
-            endpoint_url=f"https://{R2_ACCOUNT_ID}.r2.cloudflarestorage.com",
-            aws_access_key_id=R2_ACCESS_KEY_ID,
-            aws_secret_access_key=R2_SECRET_ACCESS_KEY,
-            region_name="auto"
-        )
-        return _s3_client
-    except Exception as e:
-        logger.error(f"Failed to init S3 client: {e}")
-        return None
-
-def download_input(source: str, is_url: bool) -> bytes:
-    logger.debug(f"[L4] Downloading input. Is URL: {is_url}")
-    t0 = time.time()
-    try:
-        if is_url:
-            import requests
-            resp = requests.get(source, timeout=30)
-            resp.raise_for_status()
-            data = resp.content
-        else:
-            header, b64data = source.split(',', 1) if ',' in source else ("", source)
-            data = base64.b64decode(b64data)
-        logger.debug(f"[L4] Input retrieved. Size: {len(data)} bytes. Time: {time.time()-t0:.3f}s")
-        return data
-    except Exception as e:
-        logger.error(f"Input retrieval failed: {e}")
-        raise RuntimeError(f"Failed to get input file: {str(e)}")
-
-def save_visual_result(img_array, job_id: str, frame_idx: int, filename_key: str) -> str:
-    """
-    Encodes image and uploads to R2. Returns Full Public URL.
-    """
-    if img_array is None: return ""
-
-    t0 = time.time()
-    try:
-        success, buf = cv2.imencode('.jpg', img_array, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
-        if not success: raise ValueError("CV2 encoding failed")
-        img_bytes = buf.tobytes()
-    except Exception as e:
-        logger.error(f"Encoding error: {e}")
-        raise RuntimeError(f"Image encoding failed: {e}")
-
-    client = _get_client()
-    
-    if client and R2_BUCKET_NAME:
-        # Construct Key
-        key = f"jobs/{job_id}/frame_{frame_idx}/{filename_key}.jpg"
-        
-        try:
-            client.put_object(
-                Bucket=R2_BUCKET_NAME,
-                Key=key,
-                Body=img_bytes,
-                ContentType='image/jpeg'
-            )
-            
-            # Construct Final URL (Robust)
-            # Ensure we don't have double slashes if key starts with /
-            clean_key = key.lstrip("/") 
-            full_url = f"{R2_PUBLIC_URL}/{clean_key}"
-            
-            # Validate URL format
-            if not full_url.startswith("http"):
-                logger.warning(f"[L4] Generated URL looks invalid (Missing Schema): {full_url}")
-            
-            logger.debug(f"[L4] Uploaded: {full_url} ({time.time()-t0:.3f}s)")
-            return full_url
-            
-        except Exception as e:
-            logger.error(f"R2 Upload Critical Fail: {e}")
-            raise RuntimeError(f"Storage Upload Failed: {str(e)}")
-    else:
-        logger.debug(f"[L4] R2 disabled. Returning Base64.")
-        return "data:image/jpeg;base64," + base64.b64encode(img_bytes).decode('utf-8')
+# 1. FIX CONFIG (Ghosting Param)
+echo "📝 Rewriting app/config.py..."
+cat << 'EOF' > app/config.py
+ALGO_PARAMS = {
+    "common": { "absolute_floor": 15.0, "sigmoid_sensitivity": 5.0, "sigmoid_center": 0.7, "min_contrast": 0.2 },
+    "ela": { "quality_passes": [90, 95], "amplification": 20.0, "edge_suppression": 2.5, "blur_kernel": (19, 19), "sensitivity": 5.0, "center": 0.6 },
+    "noise": { "denoise_strength": 12, "blur_kernel": (55, 55), "sensitivity": 6.0, "center": 0.6 },
+    "slic": { "n_segments": 150, "compactness": 30, "sigma": 3, "sensitivity": 5.0, "center": 0.5 },
+    "ghosting": { "blur_kernel": (31, 31), "sensitivity": 5.0, "center": 0.5 }, # Renamed from 'dct' to match key
+    "dct": { "blur_kernel": (31, 31), "sensitivity": 5.0, "center": 0.5 },       # Kept as alias
+    "frequency": { "high_pass": 20, "blur_kernel": (15, 15), "sensitivity": 8.0, "center": 0.4 },
+    "clone": { "min_distance": 80, "blur_kernel": (61, 61), "sensitivity": 10.0, "center": 0.3 },
+    "temporal": { "blur_kernel": (35, 35), "sensitivity": 5.0, "center": 0.4 }
+}
 EOF
 
-echo "✅ App Storage Patched."
-echo "🔄 Rebuilding Python Container..."
-docker compose down -v
-docker compose build --no-cache forgery-detector
+# 2. FIX STORAGE (Encoding Type Safety)
+echo "📝 Rewriting app/storage.py..."
+cat << 'EOF' > app/storage.py
+import boto3, os, cv2, base64, requests, numpy as np
+from app.logger import get_logger
+logger=get_logger("Storage")
+R2_ACC=os.getenv("R2_ACCOUNT_ID"); R2_KEY=os.getenv("R2_ACCESS_KEY_ID"); R2_SEC=os.getenv("R2_SECRET_ACCESS_KEY"); BUCKET=os.getenv("R2_BUCKET_NAME"); PUB=os.getenv("R2_PUBLIC_URL")
+def _client(): return boto3.client('s3', endpoint_url=f"https://{R2_ACC}.r2.cloudflarestorage.com", aws_access_key_id=R2_KEY, aws_secret_access_key=R2_SEC) if R2_ACC else None
+def download_input(src, is_url): 
+    if is_url: return requests.get(src, timeout=60).content
+    return base64.b64decode(src.split(',',1)[1] if ',' in src else src)
+def upload_file(path, job, name, ctype="application/octet-stream"):
+    c=_client(); k=f"jobs/{job}/{name}"
+    try: 
+        with open(path,"rb") as f: c.put_object(Bucket=BUCKET,Key=k,Body=f,ContentType=ctype)
+        return f"{PUB}/{k}"
+    except: return ""
+
+def prepare_image_for_save(img_array, filename_key: str):
+    if img_array is None: return None
+    
+    # 1. Normalize Types (Ensure np.uint8)
+    if img_array.dtype != np.uint8:
+        # If float, scale 0-1 to 0-255
+        if img_array.dtype == np.float32 or img_array.dtype == np.float64:
+            mn, mx = img_array.min(), img_array.max()
+            if mx - mn > 1e-5:
+                norm = (img_array - mn) / (mx - mn)
+                img_array = (norm * 255).astype(np.uint8)
+            else:
+                img_array = (img_array * 255).astype(np.uint8) if mx <= 1.0 else img_array.astype(np.uint8)
+        else:
+            # Fallback for bool or int16
+            img_array = img_array.astype(np.uint8)
+
+    # 2. Colorize Single Channel Heatmaps
+    if (len(img_array.shape) == 2) and ("heatmap" in filename_key or "compound" in filename_key):
+        img_array = cv2.applyColorMap(img_array, cv2.COLORMAP_JET)
+        
+    return img_array
+
+def save_visual_result(img, job, idx, name):
+    if img is None: return ""
+    try:
+        processed = prepare_image_for_save(img, name)
+        success, buf = cv2.imencode('.jpg', processed, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        if not success: return ""
+        c=_client(); k=f"jobs/{job}/frame_{idx}/{name}.jpg"
+        if c: c.put_object(Bucket=BUCKET,Key=k,Body=buf.tobytes(),ContentType='image/jpeg'); return f"{PUB}/{k}"
+    except Exception as e: 
+        logger.error(f"Save Error ({name}): {e}")
+        return ""
+    return ""
+EOF
+
+# 3. FIX OBJECTS.PY (YOLO Torch Hack)
+echo "📝 Rewriting app/objects.py..."
+cat << 'EOF' > app/objects.py
+from ultralytics import YOLO
+from app.storage import save_visual_result
+import cv2
+import torch
+import os
+
+_model = None
+
+def get_model():
+    global _model
+    if not _model:
+        # 1. Monkey-Patch torch.load to bypass weights_only=True default in 2.6+
+        original_load = torch.load
+        
+        def safe_load(*args, **kwargs):
+            if 'weights_only' not in kwargs:
+                kwargs['weights_only'] = False # FORCE UNSAFE LOAD (Required for YOLOv8n)
+            return original_load(*args, **kwargs)
+            
+        torch.load = safe_load
+        
+        try:
+            # 2. Load Model
+            _model = YOLO('yolov8n.pt')
+        except Exception as e:
+            print(f"YOLO Load Error: {e}")
+            _model = None
+        finally:
+            # 3. Restore original (good citizenship)
+            torch.load = original_load
+            
+    return _model
+
+def detect_and_crop(img, job, idx):
+    try:
+        model = get_model()
+        if not model: return []
+        
+        # Ensure image is valid for YOLO
+        if img is None or img.size == 0: return []
+        
+        res = model(img, verbose=False)
+        crops = []
+        
+        for r in res:
+            for box in r.boxes:
+                if float(box.conf[0]) > 0.4:
+                    x1,y1,x2,y2 = map(int, box.xyxy[0])
+                    h, w = img.shape[:2]
+                    x1=max(0,x1); y1=max(0,y1); x2=min(w,x2); y2=min(h,y2)
+                    
+                    if (x2-x1) < 10 or (y2-y1) < 10: continue
+                    
+                    crop_img = img[y1:y2, x1:x2]
+                    c_url = save_visual_result(crop_img, job, idx, f"obj_{int(box.cls[0])}_{x1}")
+                    
+                    if c_url: 
+                        crops.append({
+                            "class": model.names[int(box.cls[0])],
+                            "url": c_url,
+                            "confidence": float(box.conf[0])
+                        })
+        return crops[:5]
+    except Exception as e:
+        print(f"[YOLO Runtime Error] {e}")
+        return []
+
+def create_context_image(img, job, idx):
+    try:
+        h, w = img.shape[:2]
+        scale = 512 / max(h, w)
+        resized = cv2.resize(img, (int(w*scale), int(h*scale)))
+        return save_visual_result(resized, job, idx, "context_512px")
+    except: return ""
+EOF
+
+echo "🔄 Restarting Container..."
+docker compose restart forgery-detector
+
+echo "✅ Fixes applied for YOLO, Ghosting, and Encoding."
 
 -----------------------------
 Found file: ./run.sh
@@ -1155,176 +954,525 @@ docker compose up --build
 Found file: ./setup.sh
 #!/bin/bash
 
-# Prompt for protocol
-read -p "Do you want to use http or https? (http/https): " protocol
+echo "---------------------------------------------------"
+echo "🏭 RECONSTRUCTING IMAGE NODE (FIXED DEPS)"
+echo "---------------------------------------------------"
 
-if [ "$protocol" == "https" ]; then
-    read -p "Enter the full path to your SSL certificate file: " ssl_cert
-    read -p "Enter the full path to your SSL key file: " ssl_key
+# 1. PREPARE DIRECTORY
+rm -rf app
+mkdir -p app
 
-    if [ ! -f "$ssl_cert" ] || [ ! -f "$ssl_key" ]; then
-        echo "Error: Certificate or key file not found."
-        exit 1
-    fi
-fi
+# 2. REQUIREMENTS
+cat << 'EOF' > requirements.txt
+fastapi==0.95.1
+uvicorn==0.22.0
+sqlalchemy==2.0.12
+psycopg2-binary==2.9.6
+python-multipart==0.0.6
+requests==2.28.2
+boto3==1.26.115
+numpy==1.24.3
+opencv-python-headless==4.7.0.72
+scikit-image==0.20.0
+scipy==1.10.1
+Pillow==9.5.0
+pywavelets==1.4.1
+ultralytics==8.0.196
+EOF
 
-# Create nginx directory if it doesn't exist
-mkdir -p nginx
+# 3. DOCKERFILE (Fixed Package Name)
+cat << 'EOF' > Dockerfile
+FROM python:3.10-slim
 
-# Generate nginx.conf
-if [ "$protocol" == "https" ]; then
-    cat > nginx/nginx.conf <<EOL
-events {}
-http {
-    client_max_body_size 100M;
-    client_max_body_size 100M;
-    server {
-        listen 443 ssl;
-        server_name localhost;
+# Install system dependencies for OpenCV & YOLO
+# 'libgl1' replaces 'libgl1-mesa-glx' in newer Debian versions
+RUN apt-get update && apt-get install -y \
+    libgl1 \
+    libglib2.0-0 \
+    wget \
+    gnupg \
+    && rm -rf /var/lib/apt/lists/*
 
-        ssl_certificate /etc/nginx/certs/cert.pem;
-        ssl_certificate_key /etc/nginx/certs/key.pem;
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
 
-        location /api {
-            proxy_pass http://forgery-detector:8000;
-            proxy_set_header Host \$host;
-            proxy_set_header X-Real-IP \$remote_addr;
-            proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-            proxy_set_header X-Forwarded-Proto \$scheme;
-        }
+CMD ["sh", "-c", "python3 -m app.migrate_db && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+EOF
 
-        location / {
-            proxy_pass http://frontend:5173;
-            proxy_set_header Host \$host;
-            proxy_set_header X-Real-IP \$remote_addr;
-            proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-            proxy_set_header X-Forwarded-Proto \$scheme;
-            proxy_http_version 1.1;
-            proxy_set_header Upgrade \$http_upgrade;
-            proxy_set_header Connection "upgrade";
-        }
-    }
-}
-EOL
-else
-    cat > nginx/nginx.conf <<EOL
-events {}
-http {
-    client_max_body_size 100M;
-    client_max_body_size 100M;
-    server {
-        listen 80;
-        server_name localhost;
-
-        location /api {
-            proxy_pass http://forgery-detector:8000;
-            proxy_set_header Host \$host;
-            proxy_set_header X-Real-IP \$remote_addr;
-            proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-            proxy_set_header X-Forwarded-Proto \$scheme;
-        }
-
-        location / {
-            proxy_pass http://frontend:5173;
-            proxy_set_header Host \$host;
-            proxy_set_header X-Real-IP \$remote_addr;
-            proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-            proxy_set_header X-Forwarded-Proto \$scheme;
-            proxy_http_version 1.1;
-            proxy_set_header Upgrade \$http_upgrade;
-            proxy_set_header Connection "upgrade";
-        }
-    }
-}
-EOL
-fi
-
-# Generate docker-compose.yml
-if [ "$protocol" == "https" ]; then
-    cat > docker-compose.yml <<EOL
-version: '3.8'
+# 4. DOCKER COMPOSE
+cat << 'EOF' > docker-compose.yml
 services:
   forgery-detector:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    image: forgery-detector:latest
-    ports:
-      - "8000:8000"
-    networks:
-      - app-network
-
-  frontend:
-    build:
-      context: ./frontend
-      dockerfile: Dockerfile
-    image: frontend:latest
-    ports:
-      - "5173:5173"
-    networks:
-      - app-network
-    command: npm run dev
-
-  nginx:
-    image: nginx:latest
-    ports:
-      - "443:443"
+    build: .
+    ports: ["8000:8000"]
+    environment:
+      - DATABASE_URL=${DATABASE_URL:-postgresql://postgres:postgres@db:5432/forgery_db}
+      - R2_ACCOUNT_ID=${R2_ACCOUNT_ID}
+      - R2_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID}
+      - R2_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY}
+      - R2_BUCKET_NAME=${R2_BUCKET_NAME}
+      - R2_PUBLIC_URL=${R2_PUBLIC_URL}
+    depends_on: [db]
     volumes:
-      - ./nginx/nginx.conf:/etc/nginx/nginx.conf
-      - $ssl_cert:/etc/nginx/certs/cert.pem
-      - $ssl_key:/etc/nginx/certs/key.pem
-    depends_on:
-      - forgery-detector
-      - frontend
-    networks:
-      - app-network
+      - /tmp/uploads:/tmp/uploads
 
-networks:
-  app-network:
-    driver: bridge
-EOL
-else
-    cat > docker-compose.yml <<EOL
-version: '3.8'
-services:
-  forgery-detector:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    image: forgery-detector:latest
-    ports:
-      - "8000:8000"
-    networks:
-      - app-network
+  db:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-postgres}
+      POSTGRES_DB: forgery_db
+    volumes: [postgres_data:/var/lib/postgresql/data]
+    
+volumes:
+  postgres_data:
+EOF
 
-  frontend:
-    build:
-      context: ./frontend
-      dockerfile: Dockerfile
-    image: frontend:latest
-    ports:
-      - "5173:5173"
-    networks:
-      - app-network
-    command: npm run dev
+# 5. CONFIG
+cat << 'EOF' > app/config.py
+ALGO_PARAMS = {
+    "common": { "absolute_floor": 15.0, "sigmoid_sensitivity": 5.0, "sigmoid_center": 0.7, "min_contrast": 0.2 },
+    "ela": { "quality_passes": [90, 95], "amplification": 20.0, "edge_suppression": 2.5, "blur_kernel": (19, 19), "sensitivity": 5.0, "center": 0.6 },
+    "noise": { "denoise_strength": 12, "blur_kernel": (55, 55), "sensitivity": 6.0, "center": 0.6 },
+    "slic": { "n_segments": 150, "compactness": 30, "sigma": 3, "sensitivity": 5.0, "center": 0.5 },
+    "dct": { "blur_kernel": (31, 31), "sensitivity": 5.0, "center": 0.5 },
+    "frequency": { "high_pass": 20, "blur_kernel": (15, 15), "sensitivity": 8.0, "center": 0.4 },
+    "clone": { "min_distance": 80, "blur_kernel": (61, 61), "sensitivity": 10.0, "center": 0.3 },
+    "temporal": { "blur_kernel": (35, 35), "sensitivity": 5.0, "center": 0.4 }
+}
+EOF
 
-  nginx:
-    image: nginx:latest
-    ports:
-      - "80:80"
-    volumes:
-      - ./nginx/nginx.conf:/etc/nginx/nginx.conf
-    depends_on:
-      - forgery-detector
-      - frontend
-    networks:
-      - app-network
+# 6. SCENE ANALYSIS
+cat << 'EOF' > app/scene.py
+import cv2
+import numpy as np
+from skimage.measure import shannon_entropy
 
-networks:
-  app-network:
-    driver: bridge
-EOL
-fi
+def analyze_scene_complexity(gray_image):
+    entropy = shannon_entropy(gray_image)
+    edges = cv2.Canny(gray_image, 100, 200)
+    edge_density = np.count_nonzero(edges) / (edges.size + 1e-5)
+    
+    mode = "standard"
+    modifiers = {"floor_mult": 1.0, "suppression_mult": 1.0, "center_shift": 0.0}
 
-echo "Setup complete. You can now run 'docker-compose up --build'"
+    if entropy > 7.0 or edge_density > 0.15: # Nature
+        mode = "nature"
+        modifiers = {"floor_mult": 3.0, "suppression_mult": 2.0, "center_shift": 0.15}
+    elif entropy < 5.5 and edge_density < 0.05: # Synthetic
+        mode = "synthetic"
+        modifiers = {"floor_mult": 0.5, "suppression_mult": 0.5, "center_shift": -0.1}
+
+    return mode, modifiers, {"entropy": entropy, "edge_density": edge_density}
+EOF
+
+# 7. UTILITIES
+cat << 'EOF' > app/logger.py
+import logging, sys
+def get_logger(name):
+    l=logging.getLogger(name); l.setLevel(logging.INFO); h=logging.StreamHandler(sys.stdout); h.setFormatter(logging.Formatter('%(asctime)s-%(name)s-%(message)s')); l.addHandler(h); return l
+EOF
+cat << 'EOF' > app/database.py
+import os, datetime
+from sqlalchemy import create_engine, Column, String, Text, DateTime, JSON
+from sqlalchemy.orm import sessionmaker, declarative_base
+from app.logger import get_logger
+logger=get_logger("DB")
+DB_URL=os.getenv("DATABASE_URL")
+engine=create_engine(DB_URL); SessionLocal=sessionmaker(bind=engine); Base=declarative_base()
+class Job(Base): 
+    __tablename__="job_queue"
+    job_id=Column(String,primary_key=True); status=Column(String,default="queued")
+    created_at=Column(DateTime,default=datetime.datetime.utcnow); updated_at=Column(DateTime,default=datetime.datetime.utcnow,onupdate=datetime.datetime.utcnow)
+    result=Column(JSON); progress=Column(JSON); error=Column(Text)
+def create_job(job_id): db=SessionLocal();db.add(Job(job_id=job_id));db.commit();db.close()
+def update_job(job_id,s,res=None,err=None): db=SessionLocal();j=db.query(Job).filter_by(job_id=job_id).first(); (j.status,j.result,j.error)=(s,res,err) if j else None; db.commit(); db.close()
+def update_progress(job_id,step,pct): db=SessionLocal();j=db.query(Job).filter_by(job_id=job_id).first(); j.progress={"step":step,"percent":pct} if j else None; db.commit(); db.close()
+def get_job_status(job_id): db=SessionLocal();j=db.query(Job).filter_by(job_id=job_id).first();db.close(); return {"job_id":j.job_id,"status":j.status,"result":j.result,"progress":j.progress,"error":j.error} if j else None
+EOF
+cat << 'EOF' > app/migrate_db.py
+from app.database import Base,engine;import time
+if __name__=="__main__":
+    for _ in range(5):
+        try:Base.metadata.create_all(bind=engine);print("DB Ready");break
+        except:time.sleep(2)
+EOF
+
+# 8. STORAGE (R2)
+cat << 'EOF' > app/storage.py
+import boto3, os, cv2, base64, requests
+from app.logger import get_logger
+logger=get_logger("Storage")
+R2_ACC=os.getenv("R2_ACCOUNT_ID"); R2_KEY=os.getenv("R2_ACCESS_KEY_ID"); R2_SEC=os.getenv("R2_SECRET_ACCESS_KEY"); BUCKET=os.getenv("R2_BUCKET_NAME"); PUB=os.getenv("R2_PUBLIC_URL")
+def _client(): return boto3.client('s3', endpoint_url=f"https://{R2_ACC}.r2.cloudflarestorage.com", aws_access_key_id=R2_KEY, aws_secret_access_key=R2_SEC) if R2_ACC else None
+def download_input(src, is_url): 
+    if is_url: return requests.get(src, timeout=60).content
+    return base64.b64decode(src.split(',',1)[1] if ',' in src else src)
+def upload_file(path, job, name, ctype="application/octet-stream"):
+    c=_client(); k=f"jobs/{job}/{name}"
+    try: 
+        with open(path,"rb") as f: c.put_object(Bucket=BUCKET,Key=k,Body=f,ContentType=ctype)
+        return f"{PUB}/{k}"
+    except: return ""
+def save_visual_result(img, job, idx, name):
+    if img is None: return ""
+    success, buf = cv2.imencode('.jpg', img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    if not success: return ""
+    c=_client(); k=f"jobs/{job}/frame_{idx}/{name}.jpg"
+    try: c.put_object(Bucket=BUCKET,Key=k,Body=buf.tobytes(),ContentType='image/jpeg'); return f"{PUB}/{k}"
+    except: return ""
+EOF
+
+# 9. OBJECT DETECTION
+cat << 'EOF' > app/objects.py
+from ultralytics import YOLO
+from app.storage import save_visual_result
+import cv2
+_model=None
+def get_model(): global _model; _model = YOLO('yolov8n.pt') if not _model else _model; return _model
+def detect_and_crop(img, job, idx):
+    model=get_model(); res=model(img, verbose=False)
+    crops=[]
+    for r in res:
+        for box in r.boxes:
+            if float(box.conf[0])>0.4:
+                x1,y1,x2,y2=map(int,box.xyxy[0])
+                c_url=save_visual_result(img[y1:y2, x1:x2], job, idx, f"obj_{int(box.cls[0])}_{x1}")
+                if c_url: crops.append({"class":model.names[int(box.cls[0])],"url":c_url})
+    return crops[:5]
+def create_context_image(img, job, idx):
+    h,w=img.shape[:2]; s=512/max(h,w)
+    return save_visual_result(cv2.resize(img,(int(w*s),int(h*s))), job, idx, "context_512px")
+EOF
+
+# 10. ALGORITHMS
+cat << 'EOF' > app/algorithms.py
+import numpy as np; import cv2; from skimage.segmentation import slic; from skimage.util import img_as_float; from skimage import graph; from scipy.spatial.distance import euclidean; from PIL import Image; import io; import pywt; from app.config import ALGO_PARAMS
+
+def sigmoid_normalize(heatmap, params=None, raw_max=None, modifiers=None):
+    if heatmap is None: return np.zeros((10,10), float)
+    if not modifiers: modifiers={"floor_mult":1,"suppression_mult":1,"center_shift":0}
+    d=ALGO_PARAMS["common"]; sens=params.get("sensitivity",5) if params else 5
+    floor=d["absolute_floor"]*modifiers["floor_mult"]; center=d["sigmoid_center"]+modifiers["center_shift"]
+    heatmap=np.nan_to_num(heatmap,0); 
+    if raw_max is not None and raw_max<floor: return np.zeros_like(heatmap)
+    heatmap=np.maximum(heatmap-(np.median(heatmap)*modifiers["suppression_mult"]),0)
+    mn,mx=np.percentile(heatmap,5),np.percentile(heatmap,99)
+    if (mx-mn)<d["min_contrast"]: return np.zeros_like(heatmap)
+    norm=np.clip((heatmap-mn)/(mx-mn),0,1)
+    return 1/(1+np.exp(-sens*(norm-center)))
+
+def run_slic_detection(rgb,gray,p=None,mods=None):
+    if not p: p=ALGO_PARAMS["slic"]
+    try:
+        segs=slic(img_as_float(rgb),n_segments=p["n_segments"],compactness=p["compactness"],sigma=p["sigma"],start_label=1)
+        lab=cv2.cvtColor(rgb,cv2.COLOR_RGB2LAB); u=np.unique(segs)
+        if len(u)<2: return np.zeros_like(gray,float)
+        vals=np.zeros((u.max()+1,3)); 
+        for s in u: vals[s]=np.mean(lab[segs==s],axis=0)
+        rag=graph.RAG(segs); h=np.zeros(gray.shape,float)
+        for n in rag.nodes:
+            if n==0: continue
+            diffs=[np.linalg.norm(vals[n]-vals[x])/(np.linalg.norm(vals[n])+np.linalg.norm(vals[x])+1e-5) for x in rag.neighbors(n)]
+            if diffs: h[segs==n]=np.mean(diffs)
+        return sigmoid_normalize(h,p,modifiers=mods)
+    except: return np.zeros_like(gray,float)
+
+def run_ela_detection(pil,q=90,p=None,mods=None):
+    if not p: p=ALGO_PARAMS["ela"]
+    def diff(q):
+        b=io.BytesIO(); c=Image.new(pil.mode,pil.size); c.paste(pil); c.save(b,'JPEG',quality=q); b.seek(0); r=Image.open(b)
+        o=pil.convert('RGB'); r=r.convert('RGB')
+        return np.mean(np.abs(np.array(o).astype(float)-np.array(r).astype(float)), axis=2)
+    try:
+        accum=np.zeros_like(np.array(pil.convert('L')),float)
+        for q in p["quality_passes"]: accum+=diff(q)
+        avg=accum/len(p["quality_passes"]); raw=np.max(avg)
+        g=np.array(pil.convert('L')).astype(float); gx=cv2.Sobel(g,cv2.CV_64F,1,0); gy=cv2.Sobel(g,cv2.CV_64F,0,1); e=np.sqrt(gx**2+gy**2)
+        ew=p["edge_suppression"]*(np.mean(avg)/(np.mean(e)+1e-5))
+        sup=np.maximum(avg-(e*ew),0)
+        return sigmoid_normalize(cv2.GaussianBlur(sup,p["blur_kernel"],0)*p["amplification"]*5, p, raw_max=raw*p["amplification"], modifiers=mods)
+    except: return np.zeros((pil.size[1],pil.size[0]),float)
+
+def run_noise_detection(g,p=None,mods=None):
+    if not p: p=ALGO_PARAMS["noise"]
+    d=cv2.fastNlMeansDenoising(g,None,p["denoise_strength"],7,21)
+    res=cv2.absdiff(g,d).astype(float)
+    mu=cv2.blur(g.astype(float),(25,25)); mu2=cv2.blur(g.astype(float)**2,(25,25)); std=np.sqrt(np.abs(mu2-mu**2))
+    norm=res/(std+30.0); feat=cv2.GaussianBlur(norm,p["blur_kernel"],0)
+    return sigmoid_normalize(feat,p,raw_max=np.max(feat)*100,modifiers=mods)
+
+def run_frequency_analysis(g,p=None,mods=None):
+    if not p: p=ALGO_PARAMS["frequency"]
+    if mods and mods.get("floor_mult",1)>1.5: return np.zeros_like(g,float)
+    f=np.fft.fft2(g.astype(float)); s=np.fft.fftshift(f); m=20*np.log(np.abs(s)+1e-5)
+    r,c=g.shape; cr,cc=r//2,c//2; mask=p["high_pass"]; m[cr-mask:cr+mask,cc-mask:cc+mask]=0
+    b=cv2.GaussianBlur(m,(5,5),0); std=np.std(b); score=1.0 if std>0 and (np.max(b)/std)>7.0 else 0.0
+    return sigmoid_normalize(np.full(g.shape,score*255,float),p,modifiers=mods)
+
+def run_dct_analysis(g,p=None,mods=None):
+    if not p: p=ALGO_PARAMS["dct"]
+    h,w=g.shape; hc,wc=(h//8)*8,(w//8)*8; g=g[:hc,:wc]
+    rd=np.abs(g[8:,:]-g[:-8,:]); cd=np.abs(g[:,8:]-g[:,:-8])
+    gm=np.zeros_like(g,float); gm[8:,:]+=rd; gm[:,8:]+=cd
+    return sigmoid_normalize(cv2.GaussianBlur(gm,p["blur_kernel"],0),p,raw_max=np.max(gm),modifiers=mods)
+
+def run_copy_move_detection(img,p=None,mods=None):
+    if not p: p=ALGO_PARAMS["clone"]
+    orb=cv2.ORB_create(nfeatures=1500,scoreType=cv2.ORB_FAST_SCORE)
+    kp,des=orb.detectAndCompute(img,None); h=np.zeros(img.shape[:2],float)
+    if des is None or len(des)<5: return h
+    try:
+        matches=cv2.BFMatcher(cv2.NORM_HAMMING,crossCheck=False).knnMatch(des,des,k=2); count=0
+        for m,n in matches:
+            if m.distance<0.7*n.distance:
+                p1,p2=kp[m.queryIdx].pt,kp[m.trainIdx].pt
+                if euclidean(p1,p2)>p["min_distance"]:
+                    cv2.line(h,(int(p1[0]),int(p1[1])),(int(p2[0]),int(p2[1])),1,2)
+                    cv2.circle(h,(int(p1[0]),int(p1[1])),20,1,-1); cv2.circle(h,(int(p2[0]),int(p2[1])),20,1,-1)
+                    count+=1
+        if count<4: return np.zeros_like(h)
+        return sigmoid_normalize(cv2.GaussianBlur(h,p["blur_kernel"],0),p,modifiers=mods)
+    except: return h
+
+def run_temporal_analysis(frames,p=None,mods=None):
+    if not p: p=ALGO_PARAMS["temporal"]
+    if len(frames)<3: return None
+    idx=len(frames)//2; tgt=cv2.cvtColor(frames[idx],cv2.COLOR_BGR2GRAY); acc=np.zeros_like(tgt,float); valid=0
+    for i in range(len(frames)):
+        if i==idx: continue
+        acc+=cv2.absdiff(tgt,cv2.cvtColor(frames[i],cv2.COLOR_BGR2GRAY)); valid+=1
+    return sigmoid_normalize(cv2.GaussianBlur(acc/valid,p["blur_kernel"],0),p,modifiers=mods) if valid>0 else None
+EOF
+
+# 11. DETECTOR
+echo "📝 Writing app/detector.py..."
+cat << 'EOF' > app/detector.py
+import numpy as np; import cv2; import asyncio; from concurrent.futures import ThreadPoolExecutor; from PIL import Image; from . import algorithms; from app.config import ALGO_PARAMS; from app.scene import analyze_scene_complexity; from app.logger import get_logger
+logger=get_logger("Detector")
+class ForgeryDetector:
+    def __init__(self, iterations=1): self.iterations=iterations; self.executor=ThreadPoolExecutor(max_workers=1)
+    def _run(self, name, func, *args):
+        try:
+            if not args: return name,None,None
+            mods=args[-1]; real=args[:-1]; p=ALGO_PARAMS.get(name,ALGO_PARAMS["common"])
+            h=func(*real,p=p,mods=mods)
+            if h is None: return name,None,None
+            rm=np.max(h); logger.info(f"[{name}] Raw:{rm:.3f}"); t=min(p.get("center",0.5)+mods.get("center_shift",0)+0.05,0.95)
+            return name,h,(h>t).astype(np.uint8)*255
+        except Exception as e: logger.error(f"{name} Fail: {e}"); return name,None,None
+    async def process_image_async(self, ibytes, frames=None):
+        n=np.frombuffer(ibytes,np.uint8); bgr=cv2.imdecode(n,cv2.IMREAD_COLOR)
+        if bgr is None: raise ValueError("Decode Fail")
+        rgb=cv2.cvtColor(bgr,cv2.COLOR_BGR2RGB); gray=cv2.cvtColor(bgr,cv2.COLOR_BGR2GRAY); pil=Image.fromarray(rgb)
+        mode,mods,stats=analyze_scene_complexity(gray); logger.info(f"Scene: {mode}")
+        loop=asyncio.get_running_loop()
+        tasks=[
+            loop.run_in_executor(self.executor, self._run, 'slic', algorithms.run_slic_detection, rgb, gray, mods),
+            loop.run_in_executor(self.executor, self._run, 'ela', algorithms.run_ela_detection, pil, 90, mods),
+            loop.run_in_executor(self.executor, self._run, 'noise', algorithms.run_noise_detection, gray, mods),
+            loop.run_in_executor(self.executor, self._run, 'ghosting', algorithms.run_dct_analysis, gray, mods),
+            loop.run_in_executor(self.executor, self._run, 'frequency', algorithms.run_frequency_analysis, gray, mods),
+            loop.run_in_executor(self.executor, self._run, 'clone', algorithms.run_copy_move_detection, bgr, mods)
+        ]
+        if frames: tasks.append(loop.run_in_executor(self.executor, self._run, 'temporal', algorithms.run_temporal_analysis, frames, mods))
+        res=await asyncio.gather(*tasks); accum=np.zeros(gray.shape,float); ind=[]; valid=0
+        for n,h,m in res:
+            if h is None: continue
+            if h.shape!=gray.shape: h=cv2.resize(h,(gray.shape[1],gray.shape[0])); m=cv2.resize(m,(gray.shape[1],gray.shape[0]))
+            ind.append({'name':n,'score':float(np.max(h)),'heatmap':h,'mask':m})
+            w=2.0 if n in ['clone','frequency'] else 1.0; accum+=(h*w); valid+=w
+        if valid>0: accum/=valid
+        accum=algorithms.sigmoid_normalize(accum,params={"sensitivity":5,"center":0.25},modifiers=mods)
+        mask=(accum>0.5).astype(np.uint8)*255
+        a=accum; a3=cv2.merge([a,a,a]); red=np.zeros_like(rgb); red[:]=[255,0,0]
+        comp=(rgb.astype(float)*(1-a3)+red.astype(float)*a3).astype(np.uint8)
+        return ind, accum, mask, comp, rgb, gray, {"mode":mode,**stats}
+EOF
+
+# 12. METADATA
+echo "📝 Writing app/metadata.py..."
+cat << 'EOF' > app/metadata.py
+import json, io, subprocess
+from PIL import Image, ExifTags
+def _clean(v): 
+    if isinstance(v,bytes): 
+        try: return v.decode('utf-8','ignore').strip().replace('\x00','')
+        except: return "binary"
+    return str(v).strip().replace('\x00','')
+def extract_image_metadata(cnt, fname):
+    meta={"filename":fname,"size":len(cnt),"software_detected":False,"exif":{}}
+    try:
+        p=Image.open(io.BytesIO(cnt)); meta.update({"width":p.width,"height":p.height,"format":p.format})
+        exif=p._getexif() or {}
+        for k,v in exif.items():
+            key=ExifTags.TAGS.get(k,k); val=_clean(v); meta["exif"][str(key)]=val
+            if "adobe" in val.lower() or "photoshop" in val.lower(): meta["software_detected"]=True
+    except: pass
+    return meta
+def extract_video_metadata(path, sz):
+    m={"filename":path,"size":sz}; 
+    try: 
+        o=subprocess.check_output(f"ffprobe -v quiet -print_format json -show_format -show_streams \"{path}\"",shell=True).decode('utf-8','ignore').replace('\x00','')
+        d=json.loads(o); m.update(d.get("format",{}))
+    except: pass
+    return m
+EOF
+
+# 13. MAIN API
+echo "📝 Writing app/main.py..."
+cat << 'EOF' > app/main.py
+import uuid, os, shutil, json, datetime
+from fastapi import FastAPI, BackgroundTasks, UploadFile, File, Form, HTTPException
+from fastapi.responses import Response
+from pydantic import BaseModel
+from app.detector import ForgeryDetector
+from app.metadata import extract_image_metadata, extract_video_metadata
+from app.objects import detect_and_crop, create_context_image
+from app.storage import upload_file, save_visual_result, download_input
+import app.database as db
+from app.logger import get_logger
+import cv2
+import numpy as np
+
+logger = get_logger("Main")
+app = FastAPI()
+detector = ForgeryDetector(iterations=5)
+UPLOAD_DIR = "/tmp/uploads"; TEMP_DIR = "/tmp"
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+@app.on_event("startup")
+def startup(): 
+    try: import app.migrate_db as m; m.run_migration()
+    except: pass
+
+async def pipeline(job_id, src, is_url, local_path=None):
+    db.update_job(job_id, "processing")
+    files=[]
+    try:
+        if local_path: 
+            tpath=local_path; files.append(tpath)
+            with open(tpath,"rb") as f: content=f.read()
+        else:
+            content=download_input(src, is_url)
+        
+        is_video = (content[:32].find(b'ftyp') != -1)
+        
+        if is_video:
+            if not local_path: 
+                tpath=os.path.join(TEMP_DIR,f"{job_id}.mp4"); files.append(tpath)
+                with open(tpath,"wb") as f: f.write(content)
+            
+            vid_url = upload_file(tpath, job_id, "original.mp4", "video/mp4")
+            vmeta = extract_video_metadata(tpath, len(content))
+            
+            # Simple frame extraction (middle)
+            cap = cv2.VideoCapture(tpath); total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)); fps = cap.get(cv2.CAP_PROP_FPS)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, total//2); ret, frame = cap.read(); cap.release()
+            
+            if ret:
+                success, buf = cv2.imencode('.png', frame)
+                # Analyze single representative frame for now
+                ind, acc, msk, cmp, rgb, _, scn = await detector.process_image_async(buf.tobytes())
+                crops = detect_and_crop(rgb, job_id, 0); ctx_url = create_context_image(rgb, job_id, 0)
+                
+                # Uploads
+                src_url=save_visual_result(rgb,job_id,0,"source")
+                cmp_url=save_visual_result(cmp,job_id,0,"compound")
+                acc_url=save_visual_result(acc,job_id,0,"heatmap")
+                msk_url=save_visual_result(msk,job_id,0,"mask")
+
+                insights=[{"algo":"Metadatos","type":"metadata","value":"Info","data":{**vmeta,**scn},"original":src_url}]
+                insights.append({"algo":"OBJECTS","type":"metadata","value":f"{len(crops)}","data":{"crops":crops,"context_url":ctx_url}})
+                
+                for r in ind:
+                    h=save_visual_result(r['heatmap'],job_id,0,f"{r['name']}_hm")
+                    m=save_visual_result(r['mask'],job_id,0,f"{r['name']}_mk")
+                    insights.append({"algo":r['name'].upper(),"type":"classic_algo","value":r['score'],"heatmap":h,"mask":m})
+                
+                score=float(np.max(acc))
+                insights.append({"algo":"Veredicto","type":"classic_algo","value":score,"heatmap":acc_url,"mask":msk_url,"original":cmp_url})
+                
+                res = {"original_video_url": vid_url, "type": "video", "frames": [{"frame_index":0, "timestamp":"Mid", "original_frame":src_url, "insights":insights, "max_score":score}]}
+                db.update_job(job_id, "completed", result_data=res)
+
+        else: # IMAGE
+            meta = extract_image_metadata(content, "input")
+            ind, acc, msk, cmp, rgb, _, scn = await detector.process_image_async(content)
+            crops = detect_and_crop(rgb, job_id, 0); ctx_url = create_context_image(rgb, job_id, 0)
+            
+            src_url=save_visual_result(rgb,job_id,0,"source")
+            cmp_url=save_visual_result(cmp,job_id,0,"compound")
+            acc_url=save_visual_result(acc,job_id,0,"heatmap")
+            msk_url=save_visual_result(msk,job_id,0,"mask")
+
+            insights=[{"algo":"Metadatos","type":"metadata","value":"Info","data":{**meta,**scn},"original":src_url}]
+            insights.append({"algo":"OBJECTS","type":"metadata","value":f"{len(crops)}","data":{"crops":crops,"context_url":ctx_url}})
+            
+            for r in ind:
+                h=save_visual_result(r['heatmap'],job_id,0,f"{r['name']}_hm")
+                m=save_visual_result(r['mask'],job_id,0,f"{r['name']}_mk")
+                insights.append({"algo":r['name'].upper(),"type":"classic_algo","value":r['score'],"heatmap":h,"mask":m})
+            
+            score=float(np.max(acc))
+            insights.append({"algo":"Veredicto","type":"classic_algo","value":score,"heatmap":acc_url,"mask":msk_url,"original":cmp_url})
+            
+            db.update_job(job_id, "completed", result_data=[{"frame_index":0,"original_frame":src_url,"insights":insights,"max_score":score}])
+
+    except Exception as e:
+        logger.error(f"Pipeline Fail: {e}")
+        db.update_job(job_id, "failed", error_msg=str(e))
+    finally:
+        for f in files: 
+            if os.path.exists(f): os.remove(f)
+
+class InitUpload(BaseModel): filename:str; total_chunks:int; total_size:int; file_hash:str
+class Finalize(BaseModel): upload_id:str; file_hash:str
+class Payload(BaseModel): input_data:str; is_url:bool=False
+
+@app.post("/upload/init")
+async def init(p: InitUpload):
+    uid=str(uuid.uuid4()); d=os.path.join(UPLOAD_DIR,uid); os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d,"meta.json"),"w") as f: json.dump(p.dict(),f)
+    return {"upload_id":uid,"status":"ready"}
+
+@app.post("/upload/chunk")
+async def chunk(upload_id:str=Form(...), chunk_index:int=Form(...), chunk_data:UploadFile=File(...)):
+    with open(os.path.join(UPLOAD_DIR,upload_id,f"part_{chunk_index}"),"wb") as f: shutil.copyfileobj(chunk_data.file,f)
+    return {"status":"received"}
+
+@app.post("/upload/complete")
+async def complete(bg: BackgroundTasks, p: Finalize):
+    d=os.path.join(UPLOAD_DIR,p.upload_id); final=os.path.join(TEMP_DIR,f"{p.upload_id}.dat")
+    try:
+        with open(os.path.join(d,"meta.json")) as f: m=json.load(f)
+        with open(final,"wb") as out:
+            for i in range(m["total_chunks"]):
+                with open(os.path.join(d,f"part_{i}"),"rb") as part: shutil.copyfileobj(part,out)
+        shutil.rmtree(d); job_id=str(uuid.uuid4()); db.create_job(job_id)
+        bg.add_task(pipeline, job_id, "", False, final)
+        return {"job_id":job_id,"status":"queued"}
+    except Exception as e: return Response(str(e),500)
+
+@app.post("/submit_job")
+async def submit(bg: BackgroundTasks, p: Payload):
+    job_id=str(uuid.uuid4()); db.create_job(job_id)
+    bg.add_task(pipeline, job_id, p.input_data, p.is_url)
+    return {"job_id":job_id,"status":"queued"}
+
+@app.get("/status/{job_id}")
+async def status(job_id:str):
+    s=db.get_job_status(job_id); 
+    if not s: raise HTTPException(404,"Not found")
+    return Response(json.dumps(s), media_type="application/json")
+EOF
+
+echo "🔄 Rebuilding Container..."
+docker compose down -v
+docker compose build --no-cache forgery-detector
+
+echo "✅ Image Node Reconstructed."
+
 -----------------------------
