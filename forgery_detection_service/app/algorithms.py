@@ -68,6 +68,15 @@ def run_dct_analysis(g,p=None,mods=None):
     gm=np.zeros_like(g,float); gm[8:,:]+=rd; gm[:,8:]+=cd
     return sigmoid_normalize(cv2.GaussianBlur(gm,p["blur_kernel"],0),p,raw_max=np.max(gm),modifiers=mods)
 
+def run_border_artifact_detection(g,p=None,mods=None):
+    if not p: p=ALGO_PARAMS["borders"]
+    edges=cv2.Canny(g,p["canny_low"],p["canny_high"])
+    artifacts=cv2.absdiff(g,cv2.medianBlur(g,3)).astype(float)
+    kernel=np.ones((p["dilation"],p["dilation"]),np.uint8)
+    mask=cv2.dilate(edges,kernel).astype(float)/255.0
+    focused=artifacts*mask
+    return sigmoid_normalize(cv2.GaussianBlur(focused,p["blur_kernel"],0),p,raw_max=np.max(focused),modifiers=mods)
+
 def run_copy_move_detection(img,p=None,mods=None):
     if not p: p=ALGO_PARAMS["clone"]
     orb=cv2.ORB_create(nfeatures=1500,scoreType=cv2.ORB_FAST_SCORE)
@@ -85,6 +94,56 @@ def run_copy_move_detection(img,p=None,mods=None):
         if count<4: return np.zeros_like(h)
         return sigmoid_normalize(cv2.GaussianBlur(h,p["blur_kernel"],0),p,modifiers=mods)
     except: return h
+
+def run_noise_clone_detection(g,p=None,mods=None):
+    if not p: p=ALGO_PARAMS["clone_noise"]
+    noise=cv2.absdiff(g,cv2.medianBlur(g,7))
+    noise=cv2.normalize(noise,None,0,255,cv2.NORM_MINMAX)
+    orb=cv2.ORB_create(nfeatures=2000,scoreType=cv2.ORB_FAST_SCORE)
+    kp,des=orb.detectAndCompute(noise,None); h=np.zeros(g.shape,float)
+    if des is None or len(des)<10: return h
+    try:
+        matches=cv2.BFMatcher(cv2.NORM_HAMMING,crossCheck=False).knnMatch(des,des,k=2)
+        pts=[]
+        for m,n in matches:
+            if m.distance<0.75*n.distance:
+                p1,p2=kp[m.queryIdx].pt,kp[m.trainIdx].pt
+                if euclidean(p1,p2)>p["min_distance"]: pts.extend([p1,p2])
+        if len(pts)<10: return h
+        for pt in pts: cv2.circle(h,(int(pt[0]),int(pt[1])),5,1.0,-1)
+        return sigmoid_normalize(cv2.GaussianBlur(h,p["blur_kernel"],0),p,raw_max=np.max(h),modifiers=mods)
+    except: return h
+
+def run_segmented_consistency(rgb,gray,p=None,mods=None):
+    if not p: p=ALGO_PARAMS["segment_analysis"]
+    try:
+        segs=slic(img_as_float(rgb),n_segments=p["n_segments"],compactness=p["compactness"],sigma=p["sigma"],start_label=1)
+        u=np.unique(segs); h=np.zeros(gray.shape,float)
+        for s in u:
+            mask=(segs==s).astype(np.uint8); pts=cv2.findNonZero(mask)
+            if pts is None: continue
+            x,y,w,h_rect=cv2.boundingRect(pts)
+            # Add small padding
+            x=max(0,x-2); y=max(0,y-2); w=min(gray.shape[1]-x,w+4); h_rect=min(gray.shape[0]-y,h_rect+4)
+            if w<5 or h_rect<5: continue
+            
+            roi_g=gray[y:y+h_rect,x:x+w]
+            roi_p=Image.fromarray(rgb[y:y+h_rect,x:x+w])
+            
+            # Run local checks
+            # Use default params for sub-checks but disable sigmoid (raw)
+            # We can't easily disable sigmoid in current func sig without changing them.
+            # But the functions return normalized 0-1. That's fine.
+            # We'll take the max response.
+            
+            s1=np.max(run_noise_detection(roi_g,mods=mods))
+            s2=np.max(run_ela_detection(roi_p,90,mods=mods))
+            
+            score=max(s1,s2)
+            h[segs==s]=score
+            
+        return sigmoid_normalize(cv2.GaussianBlur(h,p["blur_kernel"],0),p,raw_max=np.max(h),modifiers=mods)
+    except: return np.zeros_like(gray,float)
 
 def run_temporal_analysis(frames,p=None,mods=None):
     if not p: p=ALGO_PARAMS["temporal"]

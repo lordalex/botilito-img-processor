@@ -23,18 +23,40 @@ class ForgeryDetector:
             loop.run_in_executor(self.executor, self._run, 'noise', algorithms.run_noise_detection, gray, mods),
             loop.run_in_executor(self.executor, self._run, 'ghosting', algorithms.run_dct_analysis, gray, mods),
             loop.run_in_executor(self.executor, self._run, 'frequency', algorithms.run_frequency_analysis, gray, mods),
-            loop.run_in_executor(self.executor, self._run, 'clone', algorithms.run_copy_move_detection, bgr, mods)
+            loop.run_in_executor(self.executor, self._run, 'borders', algorithms.run_border_artifact_detection, gray, mods),
+            loop.run_in_executor(self.executor, self._run, 'clone', algorithms.run_copy_move_detection, bgr, mods),
+            loop.run_in_executor(self.executor, self._run, 'clone_noise', algorithms.run_noise_clone_detection, gray, mods),
+            loop.run_in_executor(self.executor, self._run, 'segment_analysis', algorithms.run_segmented_consistency, rgb, gray, mods)
         ]
         if frames: tasks.append(loop.run_in_executor(self.executor, self._run, 'temporal', algorithms.run_temporal_analysis, frames, mods))
-        res=await asyncio.gather(*tasks); accum=np.zeros(gray.shape,float); ind=[]; valid=0
+        res=await asyncio.gather(*tasks); accum=np.zeros(gray.shape,float); ind=[]; 
+        scalar_score_accum=0.0; scalar_weight_sum=0.0
         for n,h,m in res:
             if h is None: continue
             if h.shape!=gray.shape: h=cv2.resize(h,(gray.shape[1],gray.shape[0])); m=cv2.resize(m,(gray.shape[1],gray.shape[0]))
             ind.append({'name':n,'score':float(np.max(h)),'heatmap':h,'mask':m})
-            w=2.0 if n in ['clone','frequency'] else 1.0; accum+=(h*w); valid+=w
-        if valid>0: accum/=valid
+            w=2.0 if n in ['clone','frequency','clone_noise','segment_analysis'] else 1.0
+            accum=np.maximum(accum,h) # Use MAX for final heatmap
+            scalar_score_accum+=(np.max(h)*w)
+            scalar_weight_sum+=w
+        
+        verdict_score = (scalar_score_accum/scalar_weight_sum) if scalar_weight_sum > 0 else 0.0
+
+        # Permutations of Average (Leave-One-Out)
+        orig_len=len(ind)
+        if orig_len>1:
+            for i in range(orig_len):
+                excl=ind[i]; sub_acc=np.zeros(gray.shape,float); sub_val=0
+                for j in range(orig_len):
+                    if i==j: continue
+                    item=ind[j]; w=2.0 if item['name'] in ['clone','frequency','clone_noise','segment_analysis'] else 1.0
+                    sub_acc+=(item['heatmap']*w); sub_val+=w
+                if sub_val>0: sub_acc/=sub_val
+                sub_norm=algorithms.sigmoid_normalize(sub_acc,params={"sensitivity":5,"center":0.25},modifiers=mods)
+                ind.append({'name':f"no_{excl['name']}",'score':float(np.max(sub_norm)),'heatmap':sub_norm,'mask':(sub_norm>0.5).astype(np.uint8)*255})
+
         accum=algorithms.sigmoid_normalize(accum,params={"sensitivity":5,"center":0.25},modifiers=mods)
         mask=(accum>0.5).astype(np.uint8)*255
         a=accum; a3=cv2.merge([a,a,a]); red=np.zeros_like(rgb); red[:]=[255,0,0]
-        comp=(rgb.astype(float)*(1-a3)+red.astype(float)*a3).astype(np.uint8)
-        return ind, accum, mask, comp, rgb, gray, {"mode":mode,**stats}
+        comp=cv2.cvtColor((rgb.astype(float)*(1-a3)+red.astype(float)*a3).astype(np.uint8), cv2.COLOR_RGB2BGR)
+        return ind, accum, mask, comp, bgr, gray, {"mode":mode,**stats}, verdict_score

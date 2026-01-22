@@ -63,26 +63,26 @@ async def pipeline(job_id, src, is_url, local_path=None):
             if ret:
                 success, buf = cv2.imencode('.png', frame)
                 # ANALYZE (bytes from the extracted frame)
-                ind, acc, msk, cmp, rgb, _, scn = await detector.process_image_async(buf.tobytes())
+                ind, acc, msk, cmp, src_bgr, _, scn, v_score = await detector.process_image_async(buf.tobytes())
                 
                 # ... (rest of video logic is the same)
-                crops = detect_and_crop(rgb, job_id, 0)
-                ctx_url = create_context_image(rgb, job_id, 0)
+                crops = detect_and_crop(src_bgr, job_id, 0)
+                ctx_url = create_context_image(src_bgr, job_id, 0)
                 
-                src_url=save_visual_result(rgb,job_id,0,"source")
+                src_url=save_visual_result(src_bgr,job_id,0,"source")
                 cmp_url=save_visual_result(cmp,job_id,0,"compound")
-                acc_url=save_visual_result(acc,job_id,0,"heatmap")
+                acc_url=save_visual_result((acc*255).astype(np.uint8),job_id,0,"heatmap")
                 msk_url=save_visual_result(msk,job_id,0,"mask")
 
                 insights=[{"algo":"Metadatos","type":"metadata","value":"Info","data":{**vmeta,**scn},"original":src_url}]
                 insights.append({"algo":"OBJECTS","type":"metadata","value":f"{len(crops)}","data":{"crops":crops,"context_url":ctx_url}})
                 for r in ind:
-                    h=save_visual_result(r['heatmap'],job_id,0,f"{r['name']}_hm")
+                    h=save_visual_result((r['heatmap']*255).astype(np.uint8),job_id,0,f"{r['name']}_hm")
                     m=save_visual_result(r['mask'],job_id,0,f"{r['name']}_mk")
                     insights.append({"algo":r['name'].upper(),"type":"classic_algo","value":r['score'],"heatmap":h,"mask":m})
-                score=float(np.max(acc))
-                insights.append({"algo":"Veredicto","type":"classic_algo","value":score,"heatmap":acc_url,"mask":msk_url,"original":cmp_url})
-                res = {"original_video_url": vid_url, "type": "video", "frames": [{"frame_index":0, "timestamp":"Mid", "original_frame":src_url, "insights":insights, "max_score":score}]}
+                
+                insights.append({"algo":"Veredicto","type":"classic_algo","value":v_score,"heatmap":acc_url,"mask":msk_url,"original":cmp_url})
+                res = {"original_video_url": vid_url, "type": "video", "frames": [{"frame_index":0, "timestamp":"Mid", "original_frame":src_url, "insights":insights, "max_score":v_score}]}
                 db.update_job(job_id, "completed", result_data=res)
 
         else: # IMAGE
@@ -94,31 +94,30 @@ async def pipeline(job_id, src, is_url, local_path=None):
             logger.debug(f"EXIF Data Found: {meta.get('exif')}") # Explicit Log
             
             logger.debug("Running Detector Async...")
-            ind, acc, msk, cmp, rgb, _, scn = await detector.process_image_async(content)
+            ind, acc, msk, cmp, src_bgr, _, scn, v_score = await detector.process_image_async(content)
             
             logger.debug("Running Object Detection...")
-            crops = detect_and_crop(rgb, job_id, 0)
-            ctx_url = create_context_image(rgb, job_id, 0)
+            crops = detect_and_crop(src_bgr, job_id, 0)
+            ctx_url = create_context_image(src_bgr, job_id, 0)
             
             logger.debug("Uploading Visual Results...")
-            src_url=save_visual_result(rgb,job_id,0,"source")
+            src_url=save_visual_result(src_bgr,job_id,0,"source")
             cmp_url=save_visual_result(cmp,job_id,0,"compound")
-            acc_url=save_visual_result(acc,job_id,0,"heatmap")
+            acc_url=save_visual_result((acc*255).astype(np.uint8),job_id,0,"heatmap")
             msk_url=save_visual_result(msk,job_id,0,"mask")
 
             insights=[{"algo":"Metadatos","type":"metadata","value":"Info","data":{**meta,**scn},"original":src_url}]
             insights.append({"algo":"OBJECTS","type":"metadata","value":f"{len(crops)}","data":{"crops":crops,"context_url":ctx_url}})
             
             for r in ind:
-                h=save_visual_result(r['heatmap'],job_id,0,f"{r['name']}_hm")
+                h=save_visual_result((r['heatmap']*255).astype(np.uint8),job_id,0,f"{r['name']}_hm")
                 m=save_visual_result(r['mask'],job_id,0,f"{r['name']}_mk")
                 insights.append({"algo":r['name'].upper(),"type":"classic_algo","value":r['score'],"heatmap":h,"mask":m})
             
-            score=float(np.max(acc))
-            insights.append({"algo":"Veredicto","type":"classic_algo","value":score,"heatmap":acc_url,"mask":msk_url,"original":cmp_url})
+            insights.append({"algo":"Veredicto","type":"classic_algo","value":v_score,"heatmap":acc_url,"mask":msk_url,"original":cmp_url})
             
             logger.info("Marking Job Completed in DB")
-            db.update_job(job_id, "completed", result_data=[{"frame_index":0,"original_frame":src_url,"insights":insights,"max_score":score}])
+            db.update_job(job_id, "completed", result_data=[{"frame_index":0,"original_frame":src_url,"insights":insights,"max_score":v_score}])
 
     except Exception as e:
         err_msg = traceback.format_exc()
