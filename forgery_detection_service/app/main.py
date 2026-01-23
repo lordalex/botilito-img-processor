@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from app.detector import ForgeryDetector
 from app.metadata import extract_image_metadata, extract_video_metadata
-from app.objects import detect_and_crop, create_context_image
+from app.objects import detect_and_crop, create_context_image, analyze_object_crops
 from app.storage import upload_file, save_visual_result, download_input, set_local_storage
 import app.database as db
 from app.logger import get_logger
@@ -79,58 +79,122 @@ async def pipeline(job_id, src, is_url, local_path=None):
         is_video = (content[:32].find(b'ftyp') != -1)
         
         if is_video:
-            # VIDEO PROCESSING (Simplified)
+            logger.info("🎬 Processing VIDEO input")
             tpath = input_file_path
             vid_url = upload_file(tpath, job_id, "original.mp4", "video/mp4")
             vmeta = extract_video_metadata(tpath, len(content))
-            
+
+            logger.info("📹 Extracting middle frame from video...")
             cap = cv2.VideoCapture(tpath); total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)); fps = cap.get(cv2.CAP_PROP_FPS)
             cap.set(cv2.CAP_PROP_POS_FRAMES, total//2); ret, frame = cap.read(); cap.release()
-            
+
             if ret:
+                logger.info("✅ Frame extracted, processing...")
                 success, buf = cv2.imencode('.png', frame)
+
+                logger.info("🔬 Running forgery detection algorithms...")
                 ind, acc, msk, cmp, src_bgr, _, scn, v_score = await detector.process_image_async(buf.tobytes())
+
+                logger.info("🎯 Running object detection (YOLO)...")
                 crops = detect_and_crop(src_bgr, job_id, 0)
+                logger.info(f"✅ Object detection complete. Found {len(crops)} objects")
+
+                logger.info("🖼️ Creating context image...")
                 ctx_url = create_context_image(src_bgr, job_id, 0)
-                
+
+                # Analyze each crop with forgery detection algorithms
+                if crops:
+                    logger.info("🔬 Running YOLO series: analyzing detected objects...")
+                    analyzed_crops = await analyze_object_crops(crops, src_bgr, job_id, 0, detector)
+                    logger.info(f"✅ YOLO series complete. Analyzed {len(analyzed_crops)} objects")
+                else:
+                    analyzed_crops = []
+
+                logger.info("💾 Saving visual results...")
                 src_url=save_visual_result(src_bgr,job_id,0,"source")
                 cmp_url=save_visual_result(cmp,job_id,0,"compound")
                 acc_url=save_visual_result((acc*255).astype(np.uint8),job_id,0,"heatmap")
                 msk_url=save_visual_result(msk,job_id,0,"mask")
 
+                logger.info("📦 Building insights...")
                 insights=[{"algo":"Metadatos","type":"metadata","value":"Info","data":{**vmeta,**scn},"original":src_url}]
-                insights.append({"algo":"OBJECTS","type":"metadata","value":f"{len(crops)}","data":{"crops":crops,"context_url":ctx_url}})
+                insights.append({
+                    "algo":"OBJECTS",
+                    "type":"metadata",
+                    "value":f"{len(crops)}",
+                    "data":{
+                        "crops": analyzed_crops if crops else [],
+                        "context_url":ctx_url,
+                        "analyzed": len(analyzed_crops) if crops else 0
+                    }
+                })
                 for r in ind:
                     h=save_visual_result((r['heatmap']*255).astype(np.uint8),job_id,0,f"{r['name']}_hm")
                     m=save_visual_result(r['mask'],job_id,0,f"{r['name']}_mk")
                     insights.append({"algo":r['name'].upper(),"type":"classic_algo","value":r['score'],"heatmap":h,"mask":m})
-                
+
                 insights.append({"algo":"Veredicto","type":"classic_algo","value":v_score,"heatmap":acc_url,"mask":msk_url,"original":cmp_url})
                 res = {"original_video_url": vid_url, "type": "video", "frames": [{"frame_index":0, "timestamp":"Mid", "original_frame":src_url, "insights":insights, "max_score":v_score}]}
+
+                logger.info("💾 Updating database with completed status...")
                 db.update_job(job_id, "completed", result_data=res)
+                logger.info(f"🎉 Video job {job_id} COMPLETED successfully!")
 
         else: # IMAGE
+            logger.info("📊 Extracting metadata...")
             meta = extract_image_metadata(content, "input")
+
+            logger.info("🔬 Running forgery detection algorithms...")
             ind, acc, msk, cmp, src_bgr, _, scn, v_score = await detector.process_image_async(content)
+            logger.info("✅ Forgery detection complete")
+
+            logger.info("🎯 Running object detection (YOLO)...")
             crops = detect_and_crop(src_bgr, job_id, 0)
+            logger.info(f"✅ Object detection complete. Found {len(crops)} objects")
+
+            logger.info("🖼️ Creating context image...")
             ctx_url = create_context_image(src_bgr, job_id, 0)
-            
+            logger.info("✅ Context image created")
+
+            # Analyze each crop with forgery detection algorithms
+            if crops:
+                logger.info("🔬 Running YOLO series: analyzing detected objects...")
+                analyzed_crops = await analyze_object_crops(crops, src_bgr, job_id, 0, detector)
+                logger.info(f"✅ YOLO series complete. Analyzed {len(analyzed_crops)} objects")
+            else:
+                analyzed_crops = []
+
+            logger.info("💾 Saving visual results...")
             src_url=save_visual_result(src_bgr,job_id,0,"source")
             cmp_url=save_visual_result(cmp,job_id,0,"compound")
             acc_url=save_visual_result((acc*255).astype(np.uint8),job_id,0,"heatmap")
             msk_url=save_visual_result(msk,job_id,0,"mask")
+            logger.info("✅ Visual results saved")
 
+            logger.info("📦 Building insights...")
             insights=[{"algo":"Metadatos","type":"metadata","value":"Info","data":{**meta,**scn},"original":src_url}]
-            insights.append({"algo":"OBJECTS","type":"metadata","value":f"{len(crops)}","data":{"crops":crops,"context_url":ctx_url}})
-            
+            insights.append({
+                "algo":"OBJECTS",
+                "type":"metadata",
+                "value":f"{len(crops)}",
+                "data":{
+                    "crops": analyzed_crops if crops else [],
+                    "context_url":ctx_url,
+                    "analyzed": len(analyzed_crops) if crops else 0
+                }
+            })
+
             for r in ind:
                 h=save_visual_result((r['heatmap']*255).astype(np.uint8),job_id,0,f"{r['name']}_hm")
                 m=save_visual_result(r['mask'],job_id,0,f"{r['name']}_mk")
                 insights.append({"algo":r['name'].upper(),"type":"classic_algo","value":r['score'],"heatmap":h,"mask":m})
-            
+
             insights.append({"algo":"Veredicto","type":"classic_algo","value":v_score,"heatmap":acc_url,"mask":msk_url,"original":cmp_url})
-            
+            logger.info("✅ Insights built")
+
+            logger.info("💾 Updating database with completed status...")
             db.update_job(job_id, "completed", result_data=[{"frame_index":0,"original_frame":src_url,"insights":insights,"max_score":v_score}])
+            logger.info(f"🎉 Job {job_id} COMPLETED successfully!")
 
     except Exception as e:
         err_msg = traceback.format_exc()
