@@ -1,0 +1,28 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+
+# Install dependencies
+RUN pip install --no-cache-dir requests pillow
+
+# Copy test files
+COPY test_api.py .
+COPY create_test_image.py .
+
+# Create output directory
+RUN mkdir -p /test_results
+
+# Wait for server to be ready and run tests
+CMD echo "Waiting for server to be ready..." && \
+    for i in {1..30}; do \
+        if curl -sf http://forgery-detector:8000/docs > /dev/null 2>&1; then \
+            echo "Server is ready!"; \
+            break; \
+        fi; \
+        echo "Attempt $i/30: Server not ready yet..."; \
+        sleep 2; \
+    done && \
+    echo "Running tests..." && \
+    python test_api.py && \
+    echo "Tests completed! Results saved to /test_results" && \
+    cp -r *.jpg /test_results/ 2>/dev/null || true

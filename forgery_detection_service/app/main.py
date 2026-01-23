@@ -1,11 +1,13 @@
-import uuid, os, shutil, json, datetime, traceback
+import uuid, os, shutil, json, datetime, traceback, base64
 from fastapi import FastAPI, BackgroundTasks, UploadFile, File, Form, HTTPException
-from fastapi.responses import Response
+from fastapi.responses import Response, FileResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from app.detector import ForgeryDetector
 from app.metadata import extract_image_metadata, extract_video_metadata
 from app.objects import detect_and_crop, create_context_image
-from app.storage import upload_file, save_visual_result, download_input
+from app.storage import upload_file, save_visual_result, download_input, set_local_storage
 import app.database as db
 from app.logger import get_logger
 import cv2
@@ -13,6 +15,22 @@ import numpy as np
 
 logger = get_logger("Main")
 app = FastAPI()
+
+# Enable CORS
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# SETUP LOCAL STATIC STORAGE (Fallback for R2)
+STATIC_DIR = "/tmp/static_uploads"
+os.makedirs(STATIC_DIR, exist_ok=True)
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+set_local_storage(STATIC_DIR, "http://localhost:8000/static")
+
 detector = ForgeryDetector(iterations=5)
 UPLOAD_DIR = "/tmp/uploads"; TEMP_DIR = "/tmp"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
@@ -22,38 +40,47 @@ def startup():
     try: import app.migrate_db as m; m.run_migration()
     except: pass
 
+def to_b64(img):
+    if img is None: return ""
+    if img.dtype != np.uint8:
+        if img.max() <= 1.0: img = (img * 255).astype(np.uint8)
+        else: img = img.astype(np.uint8)
+    if len(img.shape) == 2: img = cv2.applyColorMap(img, cv2.COLORMAP_JET)
+    success, buf = cv2.imencode('.png', img)
+    return base64.b64encode(buf).decode('utf-8') if success else ""
+
 async def pipeline(job_id, src, is_url, local_path=None):
     logger.info(f"🚀 STARTING PIPELINE for Job: {job_id}")
     db.update_job(job_id, "processing")
     files_to_cleanup=[]
     try:
         # --- INPUT PHASE ---
-        logger.debug("Phase 1: Input Acquisition")
-        
         input_file_path = None
         if local_path: 
-            # This is a pre-uploaded file (e.g., from chunked upload)
             input_file_path = local_path
             files_to_cleanup.append(input_file_path)
         else:
-            # Download from URL or decode Base64
             input_file_path = download_input(src, is_url)
             files_to_cleanup.append(input_file_path)
         
-        # Now, read the preserved content from the file
         with open(input_file_path, 'rb') as f:
             content = f.read()
 
-        logger.debug(f"Input acquired. Size: {len(content)} bytes")
+        logger.info(f"Input acquired. Size: {len(content)} bytes. First 20 hex: {content[:20].hex()}")
+        
+        # Verify if input is a valid image
+        n = np.frombuffer(content, np.uint8)
+        check_img = cv2.imdecode(n, cv2.IMREAD_COLOR)
+        if check_img is None:
+            logger.warning(f"⚠️ Input content could not be decoded as image! Header: {content[:20]}")
+        else:
+            logger.info(f"✅ Input decoded successfully. Shape: {check_img.shape}")
+
         is_video = (content[:32].find(b'ftyp') != -1)
         
         if is_video:
-            # --- VIDEO PHASE ---
-            logger.debug("Phase 2: Video Processing")
-            
-            # Use the downloaded temp file directly
+            # VIDEO PROCESSING (Simplified)
             tpath = input_file_path
-            
             vid_url = upload_file(tpath, job_id, "original.mp4", "video/mp4")
             vmeta = extract_video_metadata(tpath, len(content))
             
@@ -62,10 +89,7 @@ async def pipeline(job_id, src, is_url, local_path=None):
             
             if ret:
                 success, buf = cv2.imencode('.png', frame)
-                # ANALYZE (bytes from the extracted frame)
                 ind, acc, msk, cmp, src_bgr, _, scn, v_score = await detector.process_image_async(buf.tobytes())
-                
-                # ... (rest of video logic is the same)
                 crops = detect_and_crop(src_bgr, job_id, 0)
                 ctx_url = create_context_image(src_bgr, job_id, 0)
                 
@@ -86,21 +110,11 @@ async def pipeline(job_id, src, is_url, local_path=None):
                 db.update_job(job_id, "completed", result_data=res)
 
         else: # IMAGE
-            # --- IMAGE PHASE ---
-            logger.debug("Phase 2: Image Processing")
-            # CRITICAL: Extract metadata from the original, preserved byte content
-            logger.debug("Extracting metadata BEFORE processing...")
             meta = extract_image_metadata(content, "input")
-            logger.debug(f"EXIF Data Found: {meta.get('exif')}") # Explicit Log
-            
-            logger.debug("Running Detector Async...")
             ind, acc, msk, cmp, src_bgr, _, scn, v_score = await detector.process_image_async(content)
-            
-            logger.debug("Running Object Detection...")
             crops = detect_and_crop(src_bgr, job_id, 0)
             ctx_url = create_context_image(src_bgr, job_id, 0)
             
-            logger.debug("Uploading Visual Results...")
             src_url=save_visual_result(src_bgr,job_id,0,"source")
             cmp_url=save_visual_result(cmp,job_id,0,"compound")
             acc_url=save_visual_result((acc*255).astype(np.uint8),job_id,0,"heatmap")
@@ -116,7 +130,6 @@ async def pipeline(job_id, src, is_url, local_path=None):
             
             insights.append({"algo":"Veredicto","type":"classic_algo","value":v_score,"heatmap":acc_url,"mask":msk_url,"original":cmp_url})
             
-            logger.info("Marking Job Completed in DB")
             db.update_job(job_id, "completed", result_data=[{"frame_index":0,"original_frame":src_url,"insights":insights,"max_score":v_score}])
 
     except Exception as e:
@@ -124,11 +137,10 @@ async def pipeline(job_id, src, is_url, local_path=None):
         logger.critical(f"❌ PIPELINE FAILURE: {err_msg}")
         db.update_job(job_id, "failed", error_msg=str(e))
     finally:
-        # Cleanup ALL temp files created during the pipeline
         for f in files_to_cleanup: 
-            if os.path.exists(f): 
-                logger.debug(f"Cleaning up temp file: {f}")
-                os.remove(f)
+            if os.path.exists(f): os.remove(f)
+
+# --- ENDPOINTS ---
 
 class InitUpload(BaseModel): filename:str; total_chunks:int; total_size:int; file_hash:str
 class Finalize(BaseModel): upload_id:str; file_hash:str
@@ -169,3 +181,19 @@ async def status(job_id:str):
     s=db.get_job_status(job_id); 
     if not s: raise HTTPException(404,"Not found")
     return Response(json.dumps(s), media_type="application/json")
+
+# Compatibility Endpoint (Synchronous)
+@app.post("/detect")
+async def detect_endpoint(file: UploadFile = File(...)):
+    content = await file.read()
+    ind, acc, msk, cmp, src_bgr, _, scn, v_score = await detector.process_image_async(content)
+    summary = {
+        "verdict": "Fake" if v_score > 0.5 else "Real",
+        "score": float(v_score),
+        "heatmap": to_b64(acc),
+        "tampered_region": to_b64(cmp)
+    }
+    algos = []
+    for r in ind:
+        algos.append({"name": r['name'], "score": r['score'], "heatmap": to_b64(r['heatmap'])})
+    return [{"frame_index": 0, "summary": summary, "algorithms": algos, "metadata": scn}]
