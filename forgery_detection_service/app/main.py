@@ -66,21 +66,14 @@ async def pipeline(job_id, src, is_url, local_path=None):
         with open(input_file_path, 'rb') as f:
             content = f.read()
 
-        logger.info(f"Input acquired. Size: {len(content)} bytes. First 20 hex: {content[:20].hex()}")
+        logger.info(f"Input acquired. Size: {len(content)} bytes.")
         
-        # Verify if input is a valid image
-        n = np.frombuffer(content, np.uint8)
-        check_img = cv2.imdecode(n, cv2.IMREAD_COLOR)
-        if check_img is None:
-            logger.warning(f"⚠️ Input content could not be decoded as image! Header: {content[:20]}")
-        else:
-            logger.info(f"✅ Input decoded successfully. Shape: {check_img.shape}")
-
         is_video = (content[:32].find(b'ftyp') != -1)
         
         if is_video:
             logger.info("🎬 Processing VIDEO input")
             tpath = input_file_path
+            # Upload original video and get URL
             vid_url = upload_file(tpath, job_id, "original.mp4", "video/mp4")
             vmeta = extract_video_metadata(tpath, len(content))
 
@@ -97,16 +90,13 @@ async def pipeline(job_id, src, is_url, local_path=None):
 
                 logger.info("🎯 Running object detection (YOLO)...")
                 crops = detect_and_crop(src_bgr, job_id, 0)
-                logger.info(f"✅ Object detection complete. Found {len(crops)} objects")
 
                 logger.info("🖼️ Creating context image...")
                 ctx_url = create_context_image(src_bgr, job_id, 0)
 
-                # Analyze each crop with forgery detection algorithms
                 if crops:
-                    logger.info("🔬 Running YOLO series: analyzing detected objects...")
+                    logger.info("🔬 Running YOLO series...")
                     analyzed_crops = await analyze_object_crops(crops, src_bgr, job_id, 0, detector)
-                    logger.info(f"✅ YOLO series complete. Analyzed {len(analyzed_crops)} objects")
                 else:
                     analyzed_crops = []
 
@@ -117,7 +107,9 @@ async def pipeline(job_id, src, is_url, local_path=None):
                 msk_url=save_visual_result(msk,job_id,0,"mask")
 
                 logger.info("📦 Building insights...")
-                insights=[{"algo":"Metadatos","type":"metadata","value":"Info","data":{**vmeta,**scn},"original":src_url}]
+                # FIX: Use vid_url here instead of src_url so metadata points to the video file
+                insights=[{"algo":"Metadatos","type":"metadata","value":"Info","data":{**vmeta,**scn},"original":vid_url}]
+                
                 insights.append({
                     "algo":"OBJECTS",
                     "type":"metadata",
@@ -134,9 +126,22 @@ async def pipeline(job_id, src, is_url, local_path=None):
                     insights.append({"algo":r['name'].upper(),"type":"classic_algo","value":r['score'],"heatmap":h,"mask":m})
 
                 insights.append({"algo":"Veredicto","type":"classic_algo","value":v_score,"heatmap":acc_url,"mask":msk_url,"original":cmp_url})
-                res = {"original_video_url": vid_url, "type": "video", "frames": [{"frame_index":0, "timestamp":"Mid", "original_frame":src_url, "insights":insights, "max_score":v_score}]}
+                
+                res = {
+                    "original_video_url": vid_url, 
+                    "type": "video", 
+                    "frames": [
+                        {
+                            "frame_index":0, 
+                            "timestamp":"Mid", 
+                            "original_frame":src_url, 
+                            "insights":insights, 
+                            "max_score":v_score
+                        }
+                    ]
+                }
 
-                logger.info("💾 Updating database with completed status...")
+                logger.info("💾 Updating database...")
                 db.update_job(job_id, "completed", result_data=res)
                 logger.info(f"🎉 Video job {job_id} COMPLETED successfully!")
 
@@ -146,21 +151,16 @@ async def pipeline(job_id, src, is_url, local_path=None):
 
             logger.info("🔬 Running forgery detection algorithms...")
             ind, acc, msk, cmp, src_bgr, _, scn, v_score = await detector.process_image_async(content)
-            logger.info("✅ Forgery detection complete")
 
             logger.info("🎯 Running object detection (YOLO)...")
             crops = detect_and_crop(src_bgr, job_id, 0)
-            logger.info(f"✅ Object detection complete. Found {len(crops)} objects")
 
             logger.info("🖼️ Creating context image...")
             ctx_url = create_context_image(src_bgr, job_id, 0)
-            logger.info("✅ Context image created")
 
-            # Analyze each crop with forgery detection algorithms
             if crops:
-                logger.info("🔬 Running YOLO series: analyzing detected objects...")
+                logger.info("🔬 Running YOLO series...")
                 analyzed_crops = await analyze_object_crops(crops, src_bgr, job_id, 0, detector)
-                logger.info(f"✅ YOLO series complete. Analyzed {len(analyzed_crops)} objects")
             else:
                 analyzed_crops = []
 
@@ -169,7 +169,6 @@ async def pipeline(job_id, src, is_url, local_path=None):
             cmp_url=save_visual_result(cmp,job_id,0,"compound")
             acc_url=save_visual_result((acc*255).astype(np.uint8),job_id,0,"heatmap")
             msk_url=save_visual_result(msk,job_id,0,"mask")
-            logger.info("✅ Visual results saved")
 
             logger.info("📦 Building insights...")
             insights=[{"algo":"Metadatos","type":"metadata","value":"Info","data":{**meta,**scn},"original":src_url}]
@@ -190,9 +189,8 @@ async def pipeline(job_id, src, is_url, local_path=None):
                 insights.append({"algo":r['name'].upper(),"type":"classic_algo","value":r['score'],"heatmap":h,"mask":m})
 
             insights.append({"algo":"Veredicto","type":"classic_algo","value":v_score,"heatmap":acc_url,"mask":msk_url,"original":cmp_url})
-            logger.info("✅ Insights built")
 
-            logger.info("💾 Updating database with completed status...")
+            logger.info("💾 Updating database...")
             db.update_job(job_id, "completed", result_data=[{"frame_index":0,"original_frame":src_url,"insights":insights,"max_score":v_score}])
             logger.info(f"🎉 Job {job_id} COMPLETED successfully!")
 
@@ -246,7 +244,6 @@ async def status(job_id:str):
     if not s: raise HTTPException(404,"Not found")
     return Response(json.dumps(s), media_type="application/json")
 
-# Compatibility Endpoint (Synchronous)
 @app.post("/detect")
 async def detect_endpoint(file: UploadFile = File(...)):
     content = await file.read()

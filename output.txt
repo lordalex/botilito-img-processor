@@ -1,154 +1,724 @@
-Executing: find './' \( -path './node_modules' -prune \) -o \( -type f \( -false -o -regex '.*py' \) -print \)
-Found file: ./forgery_detection_service/reproduce_issue.py
+.*.py
+./.git
+Found file: ./forgery_detection_service/test_api.py
+#!/usr/bin/env python3
+"""
+Comprehensive API Testing Script for Forgery Detection Service
+
+This script tests all endpoints and validates the image processing pipeline.
+"""
+
 import requests
 import base64
 import time
 import json
 import sys
 import os
+from pathlib import Path
+from typing import Dict, Any, Optional
 
-SERVER_URL = "http://localhost:8000"
+# Configuration
+SERVER_URL = os.getenv("SERVER_URL", "http://localhost:8000")
+TIMEOUT = int(os.getenv("TIMEOUT", "60"))  # seconds to wait for job completion
+TEST_RESULTS_DIR = os.getenv("TEST_RESULTS_DIR", ".")
 
-def run_test():
-    print("--- 1. Generating Test Image ---")
+class Colors:
+    """ANSI color codes for terminal output"""
+    GREEN = '\033[92m'
+    RED = '\033[91m'
+    YELLOW = '\033[93m'
+    BLUE = '\033[94m'
+    BOLD = '\033[1m'
+    END = '\033[0m'
+
+def print_header(text: str):
+    """Print a formatted header"""
+    print(f"\n{Colors.BOLD}{Colors.BLUE}{'='*60}{Colors.END}")
+    print(f"{Colors.BOLD}{Colors.BLUE}{text.center(60)}{Colors.END}")
+    print(f"{Colors.BOLD}{Colors.BLUE}{'='*60}{Colors.END}\n")
+
+def print_success(text: str):
+    """Print success message"""
+    print(f"{Colors.GREEN}✓ {text}{Colors.END}")
+
+def print_error(text: str):
+    """Print error message"""
+    print(f"{Colors.RED}✗ {text}{Colors.END}")
+
+def print_info(text: str):
+    """Print info message"""
+    print(f"{Colors.YELLOW}ℹ {text}{Colors.END}")
+
+def ensure_test_images():
+    """Ensure test images exist"""
+    print_header("Preparing Test Images")
+
     if not os.path.exists("test_image.jpg"):
+        print_info("Test images not found. Creating them...")
         try:
             import create_test_image
             create_test_image.create_test_image()
-            print("Created test_image.jpg")
-        except ImportError:
-            print("Could not import create_test_image. using dummy.")
-            with open("test_image.jpg", "wb") as f:
-                f.write(os.urandom(1024)) # Junk
-
-    with open("test_image.jpg", "rb") as f:
-        img_bytes = f.read()
-        b64_data = base64.b64encode(img_bytes).decode('utf-8')
-        print(f"Image size: {len(img_bytes)} bytes")
-
-    print("--- 2. Submitting Job ---")
-    payload = {
-        "input_data": b64_data,
-        "is_url": False
-    }
-    
-    try:
-        res = requests.post(f"{SERVER_URL}/submit_job", json=payload)
-        res.raise_for_status()
-        job_data = res.json()
-        job_id = job_data["job_id"]
-        print(f"Job ID: {job_id}")
-    except Exception as e:
-        print(f"Submission failed: {e}")
-        return
-
-    print("--- 3. Polling Status ---")
-    for i in range(20):
-        time.sleep(1)
-        try:
-            res = requests.get(f"{SERVER_URL}/status/{job_id}")
-            res.raise_for_status()
-            status = res.json()
-            s = status["status"]
-            print(f"Status: {s}")
-            
-            if s == "completed":
-                print("Job Completed!")
-                result = status.get("result", {})
-                print(json.dumps(result, indent=2)[:500] + "...")
-                
-                # Check for QR Code URL (or any URL)
-                frames = result.get("frames", [])
-                if frames:
-                    orig_url = frames[0].get("original_frame")
-                    print(f"\nOriginal Frame URL: {orig_url}")
-                    
-                    if orig_url and orig_url.startswith("http"):
-                        # Fetch the image to see what it is
-                        print(f"Fetching result image from {orig_url}...")
-                        img_res = requests.get(orig_url)
-                        if img_res.status_code == 200:
-                            print(f"Image fetched successfully. Size: {len(img_res.content)} bytes.")
-                            with open("downloaded_result.jpg", "wb") as f:
-                                f.write(img_res.content)
-                            print("Saved to downloaded_result.jpg")
-                        else:
-                            print(f"Failed to fetch image: {img_res.status_code}")
-                return
-            elif s == "failed":
-                print(f"Job Failed: {status.get('error')}")
-                return
+            create_test_image.create_test_image("test_image_small.jpg", (400, 300))
+            print_success("Test images created successfully")
         except Exception as e:
-            print(f"Polling failed: {e}")
-            
-    print("Timeout waiting for job.")
+            print_error(f"Failed to create test images: {e}")
+            return False
+    else:
+        print_success("Test images found")
+
+    return True
+
+def test_health_check():
+    """Test if server is running"""
+    print_header("Health Check")
+    try:
+        response = requests.get(f"{SERVER_URL}/docs", timeout=5)
+        if response.status_code == 200:
+            print_success("Server is running and responding")
+            return True
+        else:
+            print_error(f"Server returned status code: {response.status_code}")
+            return False
+    except requests.exceptions.RequestException as e:
+        print_error(f"Cannot connect to server: {e}")
+        print_info(f"Make sure the server is running at {SERVER_URL}")
+        return False
+
+def test_submit_job_base64(image_path: str) -> Optional[str]:
+    """Test /submit_job endpoint with base64 encoded image"""
+    print_header(f"Testing /submit_job (Base64) with {image_path}")
+
+    try:
+        # Read and encode image
+        with open(image_path, "rb") as f:
+            img_bytes = f.read()
+            b64_data = base64.b64encode(img_bytes).decode('utf-8')
+
+        print_info(f"Image size: {len(img_bytes)} bytes")
+        print_info(f"Base64 size: {len(b64_data)} characters")
+
+        # Submit job
+        payload = {
+            "input_data": b64_data,
+            "is_url": False
+        }
+
+        response = requests.post(f"{SERVER_URL}/submit_job", json=payload)
+        response.raise_for_status()
+
+        job_data = response.json()
+        job_id = job_data.get("job_id")
+
+        if job_id:
+            print_success(f"Job submitted successfully: {job_id}")
+            return job_id
+        else:
+            print_error("No job_id in response")
+            return None
+
+    except Exception as e:
+        print_error(f"Failed to submit job: {e}")
+        return None
+
+def test_submit_job_url(image_url: str) -> Optional[str]:
+    """Test /submit_job endpoint with URL"""
+    print_header(f"Testing /submit_job (URL)")
+
+    try:
+        payload = {
+            "input_data": image_url,
+            "is_url": True
+        }
+
+        response = requests.post(f"{SERVER_URL}/submit_job", json=payload)
+        response.raise_for_status()
+
+        job_data = response.json()
+        job_id = job_data.get("job_id")
+
+        if job_id:
+            print_success(f"Job submitted successfully: {job_id}")
+            return job_id
+        else:
+            print_error("No job_id in response")
+            return None
+
+    except Exception as e:
+        print_error(f"Failed to submit job: {e}")
+        return None
+
+def poll_job_status(job_id: str, timeout: int = TIMEOUT) -> Optional[Dict[str, Any]]:
+    """Poll job status until completion or timeout"""
+    print_header(f"Polling Job Status: {job_id}")
+
+    start_time = time.time()
+    poll_count = 0
+
+    while time.time() - start_time < timeout:
+        poll_count += 1
+        try:
+            response = requests.get(f"{SERVER_URL}/status/{job_id}")
+            response.raise_for_status()
+            status_data = response.json()
+
+            status = status_data.get("status")
+            print_info(f"Poll #{poll_count}: Status = {status}")
+
+            if status == "completed":
+                print_success("Job completed successfully!")
+                return status_data
+            elif status == "failed":
+                error = status_data.get("error", "Unknown error")
+                print_error(f"Job failed: {error}")
+                return status_data
+            elif status == "processing":
+                time.sleep(2)
+            else:
+                time.sleep(1)
+
+        except Exception as e:
+            print_error(f"Error polling status: {e}")
+            time.sleep(2)
+
+    print_error(f"Timeout after {timeout} seconds")
+    return None
+
+def validate_result(status_data: Dict[str, Any]) -> bool:
+    """Validate the structure and content of the result"""
+    print_header("Validating Result Structure")
+
+    result = status_data.get("result")
+    if not result:
+        print_error("No result data in response")
+        return False
+
+    # Check if it's video or image result
+    if isinstance(result, dict) and "frames" in result:
+        # Video result
+        frames = result.get("frames", [])
+        print_info(f"Video result with {len(frames)} frames")
+    elif isinstance(result, list):
+        # Image result
+        frames = result
+        print_info(f"Image result with {len(frames)} frames")
+    else:
+        print_error("Unknown result format")
+        return False
+
+    if not frames:
+        print_error("No frames in result")
+        return False
+
+    frame = frames[0]
+
+    # Validate frame structure
+    required_fields = ["frame_index", "original_frame", "insights", "max_score"]
+    for field in required_fields:
+        if field not in frame:
+            print_error(f"Missing required field: {field}")
+            return False
+        else:
+            print_success(f"Field present: {field}")
+
+    # Validate original_frame URL
+    original_url = frame.get("original_frame")
+    if original_url:
+        print_info(f"Original frame URL: {original_url}")
+        try:
+            img_response = requests.head(original_url, timeout=5)
+            if img_response.status_code == 200:
+                print_success("Original frame URL is accessible")
+            else:
+                print_error(f"Original frame URL returned {img_response.status_code}")
+        except:
+            print_error("Could not verify original frame URL")
+
+    # Validate insights
+    insights = frame.get("insights", [])
+    print_info(f"Number of insights: {len(insights)}")
+
+    for i, insight in enumerate(insights):
+        algo_name = insight.get("algo", f"Insight {i}")
+        insight_type = insight.get("type", "unknown")
+        print_success(f"  - {algo_name} ({insight_type})")
+
+    # Validate verdict score
+    max_score = frame.get("max_score")
+    print_info(f"Verdict score: {max_score:.4f}")
+
+    return True
+
+def download_and_verify_image(url: str, save_path: str) -> bool:
+    """Download an image and verify it's valid"""
+    try:
+        # If running in Docker, replace localhost with service name
+        if "localhost" in url and os.getenv("SERVER_URL", "").startswith("http://forgery-detector"):
+            url = url.replace("localhost:8000", "forgery-detector:8000")
+
+        response = requests.get(url, timeout=10)
+        response.raise_for_status()
+
+        output_path = os.path.join(TEST_RESULTS_DIR, save_path)
+        with open(output_path, "wb") as f:
+            f.write(response.content)
+
+        # Try to verify it's a valid image
+        from PIL import Image
+        img = Image.open(output_path)
+        img.verify()
+
+        print_success(f"Downloaded and verified: {save_path} ({img.size[0]}x{img.size[1]})")
+        return True
+    except Exception as e:
+        print_error(f"Failed to download/verify image: {e}")
+        return False
+
+def test_detect_endpoint(image_path: str):
+    """Test the /detect endpoint (synchronous)"""
+    print_header(f"Testing /detect Endpoint with {image_path}")
+
+    try:
+        with open(image_path, "rb") as f:
+            files = {"file": (os.path.basename(image_path), f, "image/jpeg")}
+            response = requests.post(f"{SERVER_URL}/detect", files=files, timeout=30)
+            response.raise_for_status()
+
+        result = response.json()
+        print_success("Detect endpoint responded successfully")
+
+        if isinstance(result, list) and len(result) > 0:
+            frame = result[0]
+            summary = frame.get("summary", {})
+            verdict = summary.get("verdict", "Unknown")
+            score = summary.get("score", 0)
+
+            print_info(f"Verdict: {verdict}")
+            print_info(f"Score: {score:.4f}")
+            print_info(f"Algorithms: {len(frame.get('algorithms', []))}")
+
+            return True
+        else:
+            print_error("Unexpected response format")
+            return False
+
+    except Exception as e:
+        print_error(f"Failed to test /detect endpoint: {e}")
+        return False
+
+def run_full_test_suite():
+    """Run the complete test suite"""
+    print(f"\n{Colors.BOLD}Forgery Detection API Test Suite{Colors.END}")
+    print(f"{Colors.BOLD}Server: {SERVER_URL}{Colors.END}\n")
+
+    results = {
+        "total": 0,
+        "passed": 0,
+        "failed": 0
+    }
+
+    # Test 1: Health check
+    results["total"] += 1
+    if not test_health_check():
+        results["failed"] += 1
+        print_error("Server is not accessible. Cannot continue tests.")
+        return results
+    results["passed"] += 1
+
+    # Test 2: Ensure test images
+    if not ensure_test_images():
+        print_error("Cannot create test images. Stopping tests.")
+        return results
+
+    # Test 3: Submit job with base64
+    results["total"] += 1
+    job_id = test_submit_job_base64("test_image.jpg")
+    if job_id:
+        results["passed"] += 1
+
+        # Test 4: Poll status
+        results["total"] += 1
+        status_data = poll_job_status(job_id)
+        if status_data and status_data.get("status") == "completed":
+            results["passed"] += 1
+
+            # Test 5: Validate result
+            results["total"] += 1
+            if validate_result(status_data):
+                results["passed"] += 1
+
+                # Test 6: Download and verify original image
+                results["total"] += 1
+                result = status_data.get("result")
+                frames = result if isinstance(result, list) else result.get("frames", [])
+                if frames:
+                    original_url = frames[0].get("original_frame")
+                    if download_and_verify_image(original_url, "downloaded_original.jpg"):
+                        results["passed"] += 1
+                    else:
+                        results["failed"] += 1
+                else:
+                    results["failed"] += 1
+            else:
+                results["failed"] += 1
+        else:
+            results["failed"] += 1
+    else:
+        results["failed"] += 1
+
+    # Test 7: Test /detect endpoint
+    results["total"] += 1
+    if test_detect_endpoint("test_image.jpg"):
+        results["passed"] += 1
+    else:
+        results["failed"] += 1
+
+    return results
+
+def print_summary(results: Dict[str, int]):
+    """Print test summary"""
+    print_header("Test Summary")
+
+    total = results["total"]
+    passed = results["passed"]
+    failed = results["failed"]
+
+    print(f"Total Tests:  {total}")
+    print(f"{Colors.GREEN}Passed:       {passed}{Colors.END}")
+    print(f"{Colors.RED}Failed:       {failed}{Colors.END}")
+
+    if failed == 0:
+        print(f"\n{Colors.GREEN}{Colors.BOLD}🎉 All tests passed!{Colors.END}\n")
+        return 0
+    else:
+        print(f"\n{Colors.RED}{Colors.BOLD}⚠️  Some tests failed{Colors.END}\n")
+        return 1
 
 if __name__ == "__main__":
-    run_test()
+    try:
+        results = run_full_test_suite()
+        exit_code = print_summary(results)
+        sys.exit(exit_code)
+    except KeyboardInterrupt:
+        print(f"\n{Colors.YELLOW}Tests interrupted by user{Colors.END}")
+        sys.exit(1)
+    except Exception as e:
+        print_error(f"Unexpected error: {e}")
+        import traceback
+        traceback.print_exc()
+        sys.exit(1)
 -----------------------------
-Found file: ./forgery_detection_service/app/detector.py
-import numpy as np; import cv2; import asyncio; from concurrent.futures import ThreadPoolExecutor; from PIL import Image; from . import algorithms; from app.config import ALGO_PARAMS; from app.scene import analyze_scene_complexity; from app.logger import get_logger
-logger=get_logger("Detector")
-class ForgeryDetector:
-    def __init__(self, iterations=1): self.iterations=iterations; self.executor=ThreadPoolExecutor(max_workers=1)
-    def _run(self, name, func, *args):
+Found file: ./forgery_detection_service/run_local.sh
+#!/bin/bash
+source test_venv_check/bin/activate
+echo "Starting Local Server on port 8000..."
+uvicorn app.main:app --reload --port 8000
+-----------------------------
+Found file: ./forgery_detection_service/app/database.py
+import os, datetime
+from sqlalchemy import create_engine, Column, String, Text, DateTime, JSON
+from sqlalchemy.orm import sessionmaker, declarative_base
+from app.logger import get_logger
+logger=get_logger("DB")
+DB_URL=os.getenv("DATABASE_URL")
+engine=create_engine(DB_URL); SessionLocal=sessionmaker(bind=engine); Base=declarative_base()
+
+class Job(Base): 
+    __tablename__="job_queue"
+    job_id=Column(String,primary_key=True); status=Column(String,default="queued")
+    created_at=Column(DateTime,default=datetime.datetime.utcnow); updated_at=Column(DateTime,default=datetime.datetime.utcnow,onupdate=datetime.datetime.utcnow)
+    result=Column(JSON); progress=Column(JSON); error=Column(Text)
+
+def create_job(job_id):
+    try:
+        db=SessionLocal()
+        db.add(Job(job_id=job_id))
+        db.commit()
+        db.close()
+        logger.info(f"✅ Created job: {job_id}")
+    except Exception as e:
+        logger.error(f"❌ Failed to create job {job_id}: {e}")
+        raise
+
+def update_job(job_id, status, result_data=None, error_msg=None):
+    try:
+        db=SessionLocal()
+        j=db.query(Job).filter_by(job_id=job_id).first()
+        if j:
+            j.status = status
+            if result_data: j.result = result_data
+            if error_msg: j.error = error_msg
+            db.commit()
+            logger.info(f"✅ Updated job {job_id} to status: {status}")
+        else:
+            logger.warning(f"⚠️ Job {job_id} not found in database")
+        db.close()
+    except Exception as e:
+        logger.error(f"❌ Failed to update job {job_id}: {e}")
         try:
-            if not args: return name,None,None
-            mods=args[-1]; real=args[:-1]; p=ALGO_PARAMS.get(name,ALGO_PARAMS["common"])
-            h=func(*real,p=p,mods=mods)
-            if h is None: return name,None,None
-            rm=np.max(h); logger.info(f"[{name}] Raw:{rm:.3f}"); t=min(p.get("center",0.5)+mods.get("center_shift",0)+0.05,0.95)
-            return name,h,(h>t).astype(np.uint8)*255
-        except Exception as e: logger.error(f"{name} Fail: {e}"); return name,None,None
-    async def process_image_async(self, ibytes, frames=None):
-        n=np.frombuffer(ibytes,np.uint8); bgr=cv2.imdecode(n,cv2.IMREAD_COLOR)
-        if bgr is None: raise ValueError("Decode Fail")
-        rgb=cv2.cvtColor(bgr,cv2.COLOR_BGR2RGB); gray=cv2.cvtColor(bgr,cv2.COLOR_BGR2GRAY); pil=Image.fromarray(rgb)
-        mode,mods,stats=analyze_scene_complexity(gray); logger.info(f"Scene: {mode}")
-        loop=asyncio.get_running_loop()
-        tasks=[
-            loop.run_in_executor(self.executor, self._run, 'slic', algorithms.run_slic_detection, rgb, gray, mods),
-            loop.run_in_executor(self.executor, self._run, 'ela', algorithms.run_ela_detection, pil, 90, mods),
-            loop.run_in_executor(self.executor, self._run, 'noise', algorithms.run_noise_detection, gray, mods),
-            loop.run_in_executor(self.executor, self._run, 'ghosting', algorithms.run_dct_analysis, gray, mods),
-            loop.run_in_executor(self.executor, self._run, 'frequency', algorithms.run_frequency_analysis, gray, mods),
-            loop.run_in_executor(self.executor, self._run, 'borders', algorithms.run_border_artifact_detection, gray, mods),
-            loop.run_in_executor(self.executor, self._run, 'clone', algorithms.run_copy_move_detection, bgr, mods),
-            loop.run_in_executor(self.executor, self._run, 'clone_noise', algorithms.run_noise_clone_detection, gray, mods),
-            loop.run_in_executor(self.executor, self._run, 'segment_analysis', algorithms.run_segmented_consistency, rgb, gray, mods)
-        ]
-        if frames: tasks.append(loop.run_in_executor(self.executor, self._run, 'temporal', algorithms.run_temporal_analysis, frames, mods))
-        res=await asyncio.gather(*tasks); accum=np.zeros(gray.shape,float); ind=[]; 
-        scalar_score_accum=0.0; scalar_weight_sum=0.0
-        for n,h,m in res:
-            if h is None: continue
-            if h.shape!=gray.shape: h=cv2.resize(h,(gray.shape[1],gray.shape[0])); m=cv2.resize(m,(gray.shape[1],gray.shape[0]))
-            ind.append({'name':n,'score':float(np.max(h)),'heatmap':h,'mask':m})
-            w=2.0 if n in ['clone','frequency','clone_noise','segment_analysis'] else 1.0
-            accum=np.maximum(accum,h) # Use MAX for final heatmap
-            scalar_score_accum+=(np.max(h)*w)
-            scalar_weight_sum+=w
+            db.close()
+        except:
+            pass
+
+def update_progress(job_id,step,pct):
+    try:
+        db=SessionLocal()
+        j=db.query(Job).filter_by(job_id=job_id).first()
+        if j:
+            j.progress={"step":step,"percent":pct}
+            db.commit()
+        db.close()
+    except Exception as e:
+        logger.error(f"❌ Failed to update progress for job {job_id}: {e}")
+
+def get_job_status(job_id):
+    try:
+        db=SessionLocal()
+        j=db.query(Job).filter_by(job_id=job_id).first()
+        db.close()
+        if j:
+            return {"job_id":j.job_id,"status":j.status,"result":j.result,"progress":j.progress,"error":j.error}
+        else:
+            logger.warning(f"⚠️ Job {job_id} not found")
+            return None
+    except Exception as e:
+        logger.error(f"❌ Failed to get status for job {job_id}: {e}")
+        return None
+-----------------------------
+Found file: ./forgery_detection_service/app/objects.py
+from ultralytics import YOLO
+from app.storage import save_visual_result
+from app.logger import get_logger
+import cv2
+import torch
+import traceback
+import numpy as np
+
+logger = get_logger("Objects")
+_model = None
+
+def get_model():
+    global _model
+    if not _model:
+        logger.info("Initializing YOLO Model...")
+        original_load = torch.load
         
-        verdict_score = (scalar_score_accum/scalar_weight_sum) if scalar_weight_sum > 0 else 0.0
+        def safe_load(*args, **kwargs):
+            if 'weights_only' not in kwargs:
+                kwargs['weights_only'] = False
+            return original_load(*args, **kwargs)
+            
+        torch.load = safe_load
+        try:
+            _model = YOLO('yolov8n.pt')
+            logger.info("YOLO Model Loaded Successfully")
+        except Exception as e:
+            logger.critical(f"YOLO Load Error: {traceback.format_exc()}")
+            _model = None
+        finally:
+            torch.load = original_load
+    return _model
 
-        # Permutations of Average (Leave-One-Out)
-        orig_len=len(ind)
-        if orig_len>1:
-            for i in range(orig_len):
-                excl=ind[i]; sub_acc=np.zeros(gray.shape,float); sub_val=0
-                for j in range(orig_len):
-                    if i==j: continue
-                    item=ind[j]; w=2.0 if item['name'] in ['clone','frequency','clone_noise','segment_analysis'] else 1.0
-                    sub_acc+=(item['heatmap']*w); sub_val+=w
-                if sub_val>0: sub_acc/=sub_val
-                sub_norm=algorithms.sigmoid_normalize(sub_acc,params={"sensitivity":5,"center":0.25},modifiers=mods)
-                ind.append({'name':f"no_{excl['name']}",'score':float(np.max(sub_norm)),'heatmap':sub_norm,'mask':(sub_norm>0.5).astype(np.uint8)*255})
+def detect_and_crop(img, job, idx):
+    logger.info(f"🔍 Starting Object Detection for job {job}...")
+    try:
+        model = get_model()
+        if not model:
+            logger.warning("⚠️ YOLO Model not available, skipping object detection")
+            return []
 
-        accum=algorithms.sigmoid_normalize(accum,params={"sensitivity":5,"center":0.25},modifiers=mods)
-        mask=(accum>0.5).astype(np.uint8)*255
-        a=accum; a3=cv2.merge([a,a,a]); red=np.zeros_like(rgb); red[:]=[255,0,0]
-        comp=cv2.cvtColor((rgb.astype(float)*(1-a3)+red.astype(float)*a3).astype(np.uint8), cv2.COLOR_RGB2BGR)
-        return ind, accum, mask, comp, bgr, gray, {"mode":mode,**stats}, verdict_score
+        if img is None or img.size == 0:
+            logger.warning("⚠️ Input image for object detection is invalid")
+            return []
+
+        # Run Inference
+        logger.info("Running YOLO inference...")
+        res = model(img, verbose=False)
+        logger.info(f"✅ YOLO inference complete. Found {len(res)} result sets")
+
+        crops = []
+        for r in res:
+            logger.debug(f"Processing boxes: {len(r.boxes)}")
+            for box in r.boxes:
+                try:
+                    if float(box.conf[0]) > 0.4:
+                        x1,y1,x2,y2 = map(int, box.xyxy[0])
+                        h, w = img.shape[:2]
+                        x1=max(0,x1); y1=max(0,y1); x2=min(w,x2); y2=min(h,y2)
+
+                        if (x2-x1) < 10 or (y2-y1) < 10: continue
+
+                        crop_img = img[y1:y2, x1:x2]
+                        c_url = save_visual_result(crop_img, job, idx, f"obj_{int(box.cls[0])}_{x1}")
+
+                        if c_url:
+                            crops.append({
+                                "class": model.names[int(box.cls[0])],
+                                "url": c_url,
+                                "confidence": float(box.conf[0]),
+                                "bbox": [x1, y1, x2, y2]  # Store bbox for later analysis
+                            })
+                except Exception as box_err:
+                    logger.warning(f"Error processing box: {box_err}")
+                    continue
+
+        logger.info(f"✅ Object Detection Complete. Found {len(crops)} crops")
+        return crops[:5]
+    except Exception as e:
+        logger.error(f"❌ YOLO Runtime Error: {traceback.format_exc()}")
+        return []
+
+def create_context_image(img, job, idx):
+    try:
+        h, w = img.shape[:2]
+        scale = 512 / max(h, w)
+        resized = cv2.resize(img, (int(w*scale), int(h*scale)))
+        return save_visual_result(resized, job, idx, "context_512px")
+    except Exception as e:
+        logger.error(f"Context Image Fail: {e}")
+        return ""
+
+async def analyze_object_crops(crops_data, original_img, job_id, frame_idx, detector):
+    """
+    Run all forgery detection algorithms on each cropped YOLO object.
+
+    Args:
+        crops_data: List of crop dictionaries with 'class', 'url', 'confidence', 'bbox'
+        original_img: Original BGR image
+        job_id: Job identifier
+        frame_idx: Frame index
+        detector: ForgeryDetector instance
+
+    Returns:
+        List of crop analyses with forgery detection results
+    """
+    logger.info(f"🔬 Analyzing {len(crops_data)} object crops with forgery algorithms...")
+
+    analyzed_crops = []
+
+    for idx, crop_info in enumerate(crops_data):
+        try:
+            bbox = crop_info.get('bbox')
+            if not bbox:
+                logger.warning(f"Crop {idx} missing bbox, skipping analysis")
+                analyzed_crops.append(crop_info)
+                continue
+
+            # Extract crop from original image
+            x1, y1, x2, y2 = bbox
+            crop_img_bgr = original_img[y1:y2, x1:x2]
+
+            if crop_img_bgr.size == 0:
+                logger.warning(f"Crop {idx} is empty, skipping analysis")
+                analyzed_crops.append(crop_info)
+                continue
+
+            logger.debug(f"Analyzing crop {idx+1}/{len(crops_data)}: {crop_info['class']} ({x2-x1}x{y2-y1})")
+
+            # Convert crop to bytes for processing
+            success, crop_bytes = cv2.imencode('.png', crop_img_bgr)
+            if not success:
+                logger.warning(f"Failed to encode crop {idx}")
+                analyzed_crops.append(crop_info)
+                continue
+
+            # Run forgery detection on the crop
+            try:
+                ind, acc, msk, cmp, src_bgr, _, scn, v_score = await detector.process_image_async(
+                    crop_bytes.tobytes()
+                )
+
+                # Save crop analysis results
+                crop_name_base = f"obj_{idx}_{crop_info['class']}"
+                crop_acc_url = save_visual_result(
+                    (acc*255).astype(np.uint8),
+                    job_id, frame_idx,
+                    f"{crop_name_base}_heatmap"
+                )
+                crop_msk_url = save_visual_result(
+                    msk,
+                    job_id, frame_idx,
+                    f"{crop_name_base}_mask"
+                )
+                crop_cmp_url = save_visual_result(
+                    cmp,
+                    job_id, frame_idx,
+                    f"{crop_name_base}_compound"
+                )
+
+                # Build algorithm results for this crop
+                crop_algos = []
+                for r in ind:
+                    crop_algos.append({
+                        "name": r['name'].upper(),
+                        "score": r['score']
+                    })
+
+                # Add analysis results to crop info
+                analyzed_crop = {
+                    **crop_info,
+                    "analysis": {
+                        "verdict_score": float(v_score),
+                        "verdict": "Suspicious" if v_score > 0.5 else "Clean",
+                        "heatmap": crop_acc_url,
+                        "mask": crop_msk_url,
+                        "compound": crop_cmp_url,
+                        "algorithms": crop_algos,
+                        "scene": scn
+                    }
+                }
+
+                analyzed_crops.append(analyzed_crop)
+                logger.debug(f"✅ Crop {idx+1} analyzed: verdict_score={v_score:.3f}")
+
+            except Exception as analysis_err:
+                logger.error(f"Error analyzing crop {idx}: {analysis_err}")
+                analyzed_crops.append(crop_info)
+
+        except Exception as e:
+            logger.error(f"Error processing crop {idx}: {traceback.format_exc()}")
+            analyzed_crops.append(crop_info)
+
+    logger.info(f"✅ Completed analysis of {len(analyzed_crops)} crops")
+    return analyzed_crops
+-----------------------------
+Found file: ./forgery_detection_service/app/logger.py
+import logging, sys, os
+
+def get_logger(name):
+    # Create logger
+    logger = logging.getLogger(name)
+    
+    # Set Level (Default to DEBUG for troubleshooting)
+    logger.setLevel(logging.DEBUG)
+    
+    # Check if handler exists to prevent duplicate logs
+    if not logger.handlers:
+        # Stream Handler (Stdout)
+        handler = logging.StreamHandler(sys.stdout)
+        
+        # Detailed Format: Time - Name - Level - Message
+        formatter = logging.Formatter('%(asctime)s - %(name)s - [%(levelname)s] - %(message)s')
+        handler.setFormatter(formatter)
+        
+        logger.addHandler(handler)
+        
+    return logger
+-----------------------------
+Found file: ./forgery_detection_service/app/config.py
+ALGO_PARAMS = {
+    "common": { "absolute_floor": 15.0, "sigmoid_sensitivity": 5.0, "sigmoid_center": 0.7, "min_contrast": 0.2 },
+    "ela": { "quality_passes": [90, 95], "amplification": 20.0, "edge_suppression": 2.5, "blur_kernel": (19, 19), "sensitivity": 5.0, "center": 0.6 },
+    "noise": { "denoise_strength": 12, "blur_kernel": (55, 55), "sensitivity": 6.0, "center": 0.6 },
+    "slic": { "n_segments": 150, "compactness": 30, "sigma": 3, "sensitivity": 5.0, "center": 0.5 },
+    "ghosting": { "blur_kernel": (31, 31), "sensitivity": 5.0, "center": 0.5 }, # Renamed from 'dct' to match key
+    "dct": { "blur_kernel": (31, 31), "sensitivity": 5.0, "center": 0.5 },       # Kept as alias
+    "frequency": { "high_pass": 20, "blur_kernel": (15, 15), "sensitivity": 8.0, "center": 0.4 },
+    "clone": { "min_distance": 80, "blur_kernel": (61, 61), "sensitivity": 10.0, "center": 0.3 },
+    "clone_noise": { "min_distance": 50, "blur_kernel": (41, 41), "sensitivity": 8.0, "center": 0.4 },
+    "segment_analysis": { "n_segments": 50, "compactness": 20, "sigma": 1, "blur_kernel": (15, 15), "sensitivity": 5.0, "center": 0.5 },
+    "borders": { "canny_low": 50, "canny_high": 150, "dilation": 3, "blur_kernel": (15, 15), "sensitivity": 5.0, "center": 0.5 },
+    "temporal": { "blur_kernel": (35, 35), "sensitivity": 5.0, "center": 0.4 }
+}
 -----------------------------
 Found file: ./forgery_detection_service/app/algorithms.py
 import numpy as np; import cv2; from skimage.segmentation import slic; from skimage.util import img_as_float; from skimage import graph; from scipy.spatial.distance import euclidean; from PIL import Image; import io; import pywt; from app.config import ALGO_PARAMS
@@ -307,134 +877,8 @@ def run_temporal_analysis(frames,p=None,mods=None):
         acc+=cv2.absdiff(tgt,cv2.cvtColor(frames[i],cv2.COLOR_BGR2GRAY)); valid+=1
     return sigmoid_normalize(cv2.GaussianBlur(acc/valid,p["blur_kernel"],0),p,modifiers=mods) if valid>0 else None
 -----------------------------
-Found file: ./forgery_detection_service/app/config.py
-ALGO_PARAMS = {
-    "common": { "absolute_floor": 15.0, "sigmoid_sensitivity": 5.0, "sigmoid_center": 0.7, "min_contrast": 0.2 },
-    "ela": { "quality_passes": [90, 95], "amplification": 20.0, "edge_suppression": 2.5, "blur_kernel": (19, 19), "sensitivity": 5.0, "center": 0.6 },
-    "noise": { "denoise_strength": 12, "blur_kernel": (55, 55), "sensitivity": 6.0, "center": 0.6 },
-    "slic": { "n_segments": 150, "compactness": 30, "sigma": 3, "sensitivity": 5.0, "center": 0.5 },
-    "ghosting": { "blur_kernel": (31, 31), "sensitivity": 5.0, "center": 0.5 }, # Renamed from 'dct' to match key
-    "dct": { "blur_kernel": (31, 31), "sensitivity": 5.0, "center": 0.5 },       # Kept as alias
-    "frequency": { "high_pass": 20, "blur_kernel": (15, 15), "sensitivity": 8.0, "center": 0.4 },
-    "clone": { "min_distance": 80, "blur_kernel": (61, 61), "sensitivity": 10.0, "center": 0.3 },
-    "clone_noise": { "min_distance": 50, "blur_kernel": (41, 41), "sensitivity": 8.0, "center": 0.4 },
-    "segment_analysis": { "n_segments": 50, "compactness": 20, "sigma": 1, "blur_kernel": (15, 15), "sensitivity": 5.0, "center": 0.5 },
-    "borders": { "canny_low": 50, "canny_high": 150, "dilation": 3, "blur_kernel": (15, 15), "sensitivity": 5.0, "center": 0.5 },
-    "temporal": { "blur_kernel": (35, 35), "sensitivity": 5.0, "center": 0.4 }
-}
------------------------------
-Found file: ./forgery_detection_service/app/metadata.py
-import json, io, subprocess
-from PIL import Image, ExifTags
-def _clean(v): 
-    if isinstance(v,bytes): 
-        try: return v.decode('utf-8','ignore').strip().replace('\x00','')
-        except: return "binary"
-    return str(v).strip().replace('\x00','')
-def extract_image_metadata(cnt, fname):
-    meta={"filename":fname,"size":len(cnt),"software_detected":False,"exif":{}}
-    try:
-        p=Image.open(io.BytesIO(cnt)); meta.update({"width":p.width,"height":p.height,"format":p.format})
-        exif=p._getexif() or {result: "No se encontro metadata EXIF en el archivo"}
-        print (exif)
-        for k,v in exif.items():
-            key=ExifTags.TAGS.get(k,k); val=_clean(v); meta["exif"][str(key)]=val
-            if "adobe" in val.lower() or "photoshop" in val.lower(): meta["software_detected"]=True
-    except: pass
-    return meta
-def extract_video_metadata(path, sz):
-    m={"filename":path,"size":sz}; 
-    try: 
-        o=subprocess.check_output(f"ffprobe -v quiet -print_format json -show_format -show_streams \"{path}\"",shell=True).decode('utf-8','ignore').replace('\x00','')
-        d=json.loads(o); m.update(d.get("format",{}))
-    except: pass
-    return m
------------------------------
-Found file: ./forgery_detection_service/app/database.py
-import os, datetime
-from sqlalchemy import create_engine, Column, String, Text, DateTime, JSON
-from sqlalchemy.orm import sessionmaker, declarative_base
-from app.logger import get_logger
-logger=get_logger("DB")
-DB_URL=os.getenv("DATABASE_URL")
-engine=create_engine(DB_URL); SessionLocal=sessionmaker(bind=engine); Base=declarative_base()
-
-class Job(Base): 
-    __tablename__="job_queue"
-    job_id=Column(String,primary_key=True); status=Column(String,default="queued")
-    created_at=Column(DateTime,default=datetime.datetime.utcnow); updated_at=Column(DateTime,default=datetime.datetime.utcnow,onupdate=datetime.datetime.utcnow)
-    result=Column(JSON); progress=Column(JSON); error=Column(Text)
-
-def create_job(job_id): db=SessionLocal();db.add(Job(job_id=job_id));db.commit();db.close()
-
-# FIX: Rename args to be explicit and match callers
-def update_job(job_id, status, result_data=None, error_msg=None): 
-    db=SessionLocal()
-    j=db.query(Job).filter_by(job_id=job_id).first()
-    if j:
-        j.status = status
-        if result_data: j.result = result_data
-        if error_msg: j.error = error_msg
-        db.commit()
-    db.close()
-
-def update_progress(job_id,step,pct): db=SessionLocal();j=db.query(Job).filter_by(job_id=job_id).first(); j.progress={"step":step,"percent":pct} if j else None; db.commit(); db.close()
-def get_job_status(job_id): db=SessionLocal();j=db.query(Job).filter_by(job_id=job_id).first();db.close(); return {"job_id":j.job_id,"status":j.status,"result":j.result,"progress":j.progress,"error":j.error} if j else None
------------------------------
-Found file: ./forgery_detection_service/app/scene.py
-import cv2
-import numpy as np
-from skimage.measure import shannon_entropy
-
-def analyze_scene_complexity(gray_image):
-    entropy = shannon_entropy(gray_image)
-    edges = cv2.Canny(gray_image, 100, 200)
-    edge_density = np.count_nonzero(edges) / (edges.size + 1e-5)
-    
-    mode = "standard"
-    modifiers = {"floor_mult": 1.0, "suppression_mult": 1.0, "center_shift": 0.0}
-
-    if entropy > 7.0 or edge_density > 0.15: # Nature
-        mode = "nature"
-        modifiers = {"floor_mult": 3.0, "suppression_mult": 2.0, "center_shift": 0.15}
-    elif entropy < 5.5 and edge_density < 0.05: # Synthetic
-        mode = "synthetic"
-        modifiers = {"floor_mult": 0.5, "suppression_mult": 0.5, "center_shift": -0.1}
-
-    return mode, modifiers, {"entropy": entropy, "edge_density": edge_density}
------------------------------
-Found file: ./forgery_detection_service/app/migrate_db.py
-from app.database import Base,engine;import time
-if __name__=="__main__":
-    for _ in range(5):
-        try:Base.metadata.create_all(bind=engine);print("DB Ready");break
-        except:time.sleep(2)
------------------------------
-Found file: ./forgery_detection_service/app/logger.py
-import logging, sys, os
-
-def get_logger(name):
-    # Create logger
-    logger = logging.getLogger(name)
-    
-    # Set Level (Default to DEBUG for troubleshooting)
-    logger.setLevel(logging.DEBUG)
-    
-    # Check if handler exists to prevent duplicate logs
-    if not logger.handlers:
-        # Stream Handler (Stdout)
-        handler = logging.StreamHandler(sys.stdout)
-        
-        # Detailed Format: Time - Name - Level - Message
-        formatter = logging.Formatter('%(asctime)s - %(name)s - [%(levelname)s] - %(message)s')
-        handler.setFormatter(formatter)
-        
-        logger.addHandler(handler)
-        
-    return logger
------------------------------
 Found file: ./forgery_detection_service/app/storage.py
-import boto3, os, cv2, base64, requests, uuid
+import boto3, os, cv2, base64, requests, uuid, numpy as np
 from app.logger import get_logger
 import traceback
 import shutil
@@ -502,9 +946,38 @@ def upload_file(path, job, name, ctype="application/octet-stream"):
     
     return ""
 
+def prepare_image_for_save(img_array, filename_key: str):
+    """Prepares an image array for saving by normalizing and applying colormaps."""
+    if img_array is None: return None
+
+    # Convert to uint8 if needed
+    if img_array.dtype != np.uint8:
+        if img_array.dtype == np.float32 or img_array.dtype == np.float64:
+            # Normalize float images
+            mn, mx = img_array.min(), img_array.max()
+            if mx - mn > 1e-5:
+                norm = (img_array - mn) / (mx - mn)
+                img_array = (norm * 255).astype(np.uint8)
+            else:
+                # If range is small, check if values are 0-1 or already in 0-255
+                img_array = (img_array * 255).astype(np.uint8) if mx <= 1.0 else img_array.astype(np.uint8)
+        else:
+            img_array = img_array.astype(np.uint8)
+
+    # Apply colormap to grayscale heatmaps and compound images for better visualization
+    if (len(img_array.shape) == 2) and ("heatmap" in filename_key or "compound" in filename_key):
+        img_array = cv2.applyColorMap(img_array, cv2.COLORMAP_JET)
+
+    return img_array
+
 def save_visual_result(img, job, idx, name):
     if img is None: return ""
-    success, buf = cv2.imencode('.jpg', img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+
+    # Prepare the image for saving (normalization and colormap)
+    processed = prepare_image_for_save(img, name)
+    if processed is None: return ""
+
+    success, buf = cv2.imencode('.jpg', processed, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
     if not success: return ""
     
     c = _client()
@@ -526,91 +999,76 @@ def save_visual_result(img, job, idx, name):
         return f"{LOCAL_URL}/{job}/frame_{idx}/{filename}"
 
     return ""-----------------------------
-Found file: ./forgery_detection_service/app/objects.py
-from ultralytics import YOLO
-from app.storage import save_visual_result
-from app.logger import get_logger
-import cv2
-import torch
-import traceback
-
-logger = get_logger("Objects")
-_model = None
-
-def get_model():
-    global _model
-    if not _model:
-        logger.info("Initializing YOLO Model...")
-        original_load = torch.load
-        
-        def safe_load(*args, **kwargs):
-            if 'weights_only' not in kwargs:
-                kwargs['weights_only'] = False
-            return original_load(*args, **kwargs)
-            
-        torch.load = safe_load
+Found file: ./forgery_detection_service/app/detector.py
+import numpy as np; import cv2; import asyncio; from concurrent.futures import ThreadPoolExecutor; from PIL import Image; from . import algorithms; from app.config import ALGO_PARAMS; from app.scene import analyze_scene_complexity; from app.logger import get_logger
+logger=get_logger("Detector")
+class ForgeryDetector:
+    def __init__(self, iterations=1): self.iterations=iterations; self.executor=ThreadPoolExecutor(max_workers=1)
+    def _run(self, name, func, *args):
         try:
-            _model = YOLO('yolov8n.pt')
-            logger.info("YOLO Model Loaded Successfully")
-        except Exception as e:
-            logger.critical(f"YOLO Load Error: {traceback.format_exc()}")
-            _model = None
-        finally:
-            torch.load = original_load
-    return _model
+            if not args: return name,None,None
+            mods=args[-1]; real=args[:-1]; p=ALGO_PARAMS.get(name,ALGO_PARAMS["common"])
+            h=func(*real,p=p,mods=mods)
+            if h is None: return name,None,None
+            rm=np.max(h); logger.info(f"[{name}] Raw:{rm:.3f}"); t=min(p.get("center",0.5)+mods.get("center_shift",0)+0.05,0.95)
+            return name,h,(h>t).astype(np.uint8)*255
+        except Exception as e: logger.error(f"{name} Fail: {e}"); return name,None,None
+    async def process_image_async(self, ibytes, frames=None):
+        n=np.frombuffer(ibytes,np.uint8); bgr=cv2.imdecode(n,cv2.IMREAD_COLOR)
+        if bgr is None: raise ValueError("Decode Fail")
+        rgb=cv2.cvtColor(bgr,cv2.COLOR_BGR2RGB); gray=cv2.cvtColor(bgr,cv2.COLOR_BGR2GRAY); pil=Image.fromarray(rgb)
+        mode,mods,stats=analyze_scene_complexity(gray); logger.info(f"Scene: {mode}")
+        loop=asyncio.get_running_loop()
+        tasks=[
+            loop.run_in_executor(self.executor, self._run, 'slic', algorithms.run_slic_detection, rgb, gray, mods),
+            loop.run_in_executor(self.executor, self._run, 'ela', algorithms.run_ela_detection, pil, 90, mods),
+            loop.run_in_executor(self.executor, self._run, 'noise', algorithms.run_noise_detection, gray, mods),
+            loop.run_in_executor(self.executor, self._run, 'ghosting', algorithms.run_dct_analysis, gray, mods),
+            loop.run_in_executor(self.executor, self._run, 'frequency', algorithms.run_frequency_analysis, gray, mods),
+            loop.run_in_executor(self.executor, self._run, 'borders', algorithms.run_border_artifact_detection, gray, mods),
+            loop.run_in_executor(self.executor, self._run, 'clone', algorithms.run_copy_move_detection, bgr, mods),
+            loop.run_in_executor(self.executor, self._run, 'clone_noise', algorithms.run_noise_clone_detection, gray, mods),
+            loop.run_in_executor(self.executor, self._run, 'segment_analysis', algorithms.run_segmented_consistency, rgb, gray, mods)
+        ]
+        if frames: tasks.append(loop.run_in_executor(self.executor, self._run, 'temporal', algorithms.run_temporal_analysis, frames, mods))
+        res=await asyncio.gather(*tasks); accum=np.zeros(gray.shape,float); ind=[]; 
+        scalar_score_accum=0.0; scalar_weight_sum=0.0
+        for n,h,m in res:
+            if h is None: continue
+            if h.shape!=gray.shape: h=cv2.resize(h,(gray.shape[1],gray.shape[0])); m=cv2.resize(m,(gray.shape[1],gray.shape[0]))
+            ind.append({'name':n,'score':float(np.max(h)),'heatmap':h,'mask':m})
+            w=2.0 if n in ['clone','frequency','clone_noise','segment_analysis'] else 1.0
+            accum=np.maximum(accum,h) # Use MAX for final heatmap
+            scalar_score_accum+=(np.max(h)*w)
+            scalar_weight_sum+=w
+        
+        verdict_score = (scalar_score_accum/scalar_weight_sum) if scalar_weight_sum > 0 else 0.0
 
-def detect_and_crop(img, job, idx):
-    logger.debug(f"Starting Object Detection for job {job}...")
-    try:
-        model = get_model()
-        if not model: 
-            logger.error("Model not available.")
-            return []
-        
-        if img is None or img.size == 0: 
-            logger.warning("Input image for object detection is invalid.")
-            return []
-        
-        # Run Inference
-        logger.debug("Running YOLO inference...")
-        res = model(img, verbose=False)
-        logger.debug(f"Inference complete. Found {len(res)} result sets.")
-        
-        crops = []
-        for r in res:
-            logger.debug(f"Processing boxes: {len(r.boxes)}")
-            for box in r.boxes:
-                if float(box.conf[0]) > 0.4:
-                    x1,y1,x2,y2 = map(int, box.xyxy[0])
-                    h, w = img.shape[:2]
-                    x1=max(0,x1); y1=max(0,y1); x2=min(w,x2); y2=min(h,y2)
-                    
-                    if (x2-x1) < 10 or (y2-y1) < 10: continue
-                    
-                    crop_img = img[y1:y2, x1:x2]
-                    c_url = save_visual_result(crop_img, job, idx, f"obj_{int(box.cls[0])}_{x1}")
-                    
-                    if c_url: 
-                        crops.append({
-                            "class": model.names[int(box.cls[0])],
-                            "url": c_url,
-                            "confidence": float(box.conf[0])
-                        })
-        logger.info(f"Object Detection Complete. Found {len(crops)} crops.")
-        return crops[:5]
-    except Exception as e:
-        logger.error(f"[YOLO Runtime Error] {traceback.format_exc()}")
-        return []
+        # Permutations of Average (Leave-One-Out)
+        orig_len=len(ind)
+        if orig_len>1:
+            for i in range(orig_len):
+                excl=ind[i]; sub_acc=np.zeros(gray.shape,float); sub_val=0
+                for j in range(orig_len):
+                    if i==j: continue
+                    item=ind[j]; w=2.0 if item['name'] in ['clone','frequency','clone_noise','segment_analysis'] else 1.0
+                    sub_acc+=(item['heatmap']*w); sub_val+=w
+                if sub_val>0: sub_acc/=sub_val
+                sub_norm=algorithms.sigmoid_normalize(sub_acc,params={"sensitivity":5,"center":0.25},modifiers=mods)
+                ind.append({'name':f"no_{excl['name']}",'score':float(np.max(sub_norm)),'heatmap':sub_norm,'mask':(sub_norm>0.5).astype(np.uint8)*255})
 
-def create_context_image(img, job, idx):
-    try:
-        h, w = img.shape[:2]
-        scale = 512 / max(h, w)
-        resized = cv2.resize(img, (int(w*scale), int(h*scale)))
-        return save_visual_result(resized, job, idx, "context_512px")
-    except Exception as e:
-        logger.error(f"Context Image Fail: {e}")
-        return ""
+        accum=algorithms.sigmoid_normalize(accum,params={"sensitivity":5,"center":0.25},modifiers=mods)
+        mask=(accum>0.5).astype(np.uint8)*255
+        a=accum; a3=cv2.merge([a,a,a]); red=np.zeros_like(rgb); red[:]=[255,0,0]
+        comp=cv2.cvtColor((rgb.astype(float)*(1-a3)+red.astype(float)*a3).astype(np.uint8), cv2.COLOR_RGB2BGR)
+        return ind, accum, mask, comp, bgr, gray, {"mode":mode,**stats}, verdict_score
+-----------------------------
+Found file: ./forgery_detection_service/app/migrate_db.py
+from app.database import Base,engine;import time
+if __name__=="__main__":
+    for _ in range(5):
+        try:Base.metadata.create_all(bind=engine);print("DB Ready");break
+        except:time.sleep(2)
 -----------------------------
 Found file: ./forgery_detection_service/app/main.py
 import uuid, os, shutil, json, datetime, traceback, base64
@@ -621,7 +1079,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from app.detector import ForgeryDetector
 from app.metadata import extract_image_metadata, extract_video_metadata
-from app.objects import detect_and_crop, create_context_image
+from app.objects import detect_and_crop, create_context_image, analyze_object_crops
 from app.storage import upload_file, save_visual_result, download_input, set_local_storage
 import app.database as db
 from app.logger import get_logger
@@ -694,58 +1152,122 @@ async def pipeline(job_id, src, is_url, local_path=None):
         is_video = (content[:32].find(b'ftyp') != -1)
         
         if is_video:
-            # VIDEO PROCESSING (Simplified)
+            logger.info("🎬 Processing VIDEO input")
             tpath = input_file_path
             vid_url = upload_file(tpath, job_id, "original.mp4", "video/mp4")
             vmeta = extract_video_metadata(tpath, len(content))
-            
+
+            logger.info("📹 Extracting middle frame from video...")
             cap = cv2.VideoCapture(tpath); total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)); fps = cap.get(cv2.CAP_PROP_FPS)
             cap.set(cv2.CAP_PROP_POS_FRAMES, total//2); ret, frame = cap.read(); cap.release()
-            
+
             if ret:
+                logger.info("✅ Frame extracted, processing...")
                 success, buf = cv2.imencode('.png', frame)
+
+                logger.info("🔬 Running forgery detection algorithms...")
                 ind, acc, msk, cmp, src_bgr, _, scn, v_score = await detector.process_image_async(buf.tobytes())
+
+                logger.info("🎯 Running object detection (YOLO)...")
                 crops = detect_and_crop(src_bgr, job_id, 0)
+                logger.info(f"✅ Object detection complete. Found {len(crops)} objects")
+
+                logger.info("🖼️ Creating context image...")
                 ctx_url = create_context_image(src_bgr, job_id, 0)
-                
+
+                # Analyze each crop with forgery detection algorithms
+                if crops:
+                    logger.info("🔬 Running YOLO series: analyzing detected objects...")
+                    analyzed_crops = await analyze_object_crops(crops, src_bgr, job_id, 0, detector)
+                    logger.info(f"✅ YOLO series complete. Analyzed {len(analyzed_crops)} objects")
+                else:
+                    analyzed_crops = []
+
+                logger.info("💾 Saving visual results...")
                 src_url=save_visual_result(src_bgr,job_id,0,"source")
                 cmp_url=save_visual_result(cmp,job_id,0,"compound")
                 acc_url=save_visual_result((acc*255).astype(np.uint8),job_id,0,"heatmap")
                 msk_url=save_visual_result(msk,job_id,0,"mask")
 
+                logger.info("📦 Building insights...")
                 insights=[{"algo":"Metadatos","type":"metadata","value":"Info","data":{**vmeta,**scn},"original":src_url}]
-                insights.append({"algo":"OBJECTS","type":"metadata","value":f"{len(crops)}","data":{"crops":crops,"context_url":ctx_url}})
+                insights.append({
+                    "algo":"OBJECTS",
+                    "type":"metadata",
+                    "value":f"{len(crops)}",
+                    "data":{
+                        "crops": analyzed_crops if crops else [],
+                        "context_url":ctx_url,
+                        "analyzed": len(analyzed_crops) if crops else 0
+                    }
+                })
                 for r in ind:
                     h=save_visual_result((r['heatmap']*255).astype(np.uint8),job_id,0,f"{r['name']}_hm")
                     m=save_visual_result(r['mask'],job_id,0,f"{r['name']}_mk")
                     insights.append({"algo":r['name'].upper(),"type":"classic_algo","value":r['score'],"heatmap":h,"mask":m})
-                
+
                 insights.append({"algo":"Veredicto","type":"classic_algo","value":v_score,"heatmap":acc_url,"mask":msk_url,"original":cmp_url})
                 res = {"original_video_url": vid_url, "type": "video", "frames": [{"frame_index":0, "timestamp":"Mid", "original_frame":src_url, "insights":insights, "max_score":v_score}]}
+
+                logger.info("💾 Updating database with completed status...")
                 db.update_job(job_id, "completed", result_data=res)
+                logger.info(f"🎉 Video job {job_id} COMPLETED successfully!")
 
         else: # IMAGE
+            logger.info("📊 Extracting metadata...")
             meta = extract_image_metadata(content, "input")
+
+            logger.info("🔬 Running forgery detection algorithms...")
             ind, acc, msk, cmp, src_bgr, _, scn, v_score = await detector.process_image_async(content)
+            logger.info("✅ Forgery detection complete")
+
+            logger.info("🎯 Running object detection (YOLO)...")
             crops = detect_and_crop(src_bgr, job_id, 0)
+            logger.info(f"✅ Object detection complete. Found {len(crops)} objects")
+
+            logger.info("🖼️ Creating context image...")
             ctx_url = create_context_image(src_bgr, job_id, 0)
-            
+            logger.info("✅ Context image created")
+
+            # Analyze each crop with forgery detection algorithms
+            if crops:
+                logger.info("🔬 Running YOLO series: analyzing detected objects...")
+                analyzed_crops = await analyze_object_crops(crops, src_bgr, job_id, 0, detector)
+                logger.info(f"✅ YOLO series complete. Analyzed {len(analyzed_crops)} objects")
+            else:
+                analyzed_crops = []
+
+            logger.info("💾 Saving visual results...")
             src_url=save_visual_result(src_bgr,job_id,0,"source")
             cmp_url=save_visual_result(cmp,job_id,0,"compound")
             acc_url=save_visual_result((acc*255).astype(np.uint8),job_id,0,"heatmap")
             msk_url=save_visual_result(msk,job_id,0,"mask")
+            logger.info("✅ Visual results saved")
 
+            logger.info("📦 Building insights...")
             insights=[{"algo":"Metadatos","type":"metadata","value":"Info","data":{**meta,**scn},"original":src_url}]
-            insights.append({"algo":"OBJECTS","type":"metadata","value":f"{len(crops)}","data":{"crops":crops,"context_url":ctx_url}})
-            
+            insights.append({
+                "algo":"OBJECTS",
+                "type":"metadata",
+                "value":f"{len(crops)}",
+                "data":{
+                    "crops": analyzed_crops if crops else [],
+                    "context_url":ctx_url,
+                    "analyzed": len(analyzed_crops) if crops else 0
+                }
+            })
+
             for r in ind:
                 h=save_visual_result((r['heatmap']*255).astype(np.uint8),job_id,0,f"{r['name']}_hm")
                 m=save_visual_result(r['mask'],job_id,0,f"{r['name']}_mk")
                 insights.append({"algo":r['name'].upper(),"type":"classic_algo","value":r['score'],"heatmap":h,"mask":m})
-            
+
             insights.append({"algo":"Veredicto","type":"classic_algo","value":v_score,"heatmap":acc_url,"mask":msk_url,"original":cmp_url})
-            
+            logger.info("✅ Insights built")
+
+            logger.info("💾 Updating database with completed status...")
             db.update_job(job_id, "completed", result_data=[{"frame_index":0,"original_frame":src_url,"insights":insights,"max_score":v_score}])
+            logger.info(f"🎉 Job {job_id} COMPLETED successfully!")
 
     except Exception as e:
         err_msg = traceback.format_exc()
@@ -813,168 +1335,1967 @@ async def detect_endpoint(file: UploadFile = File(...)):
         algos.append({"name": r['name'], "score": r['score'], "heatmap": to_b64(r['heatmap'])})
     return [{"frame_index": 0, "summary": summary, "algorithms": algos, "metadata": scn}]
 -----------------------------
-Found file: ./forgery_detection_service/frontend/node_modules/flatted/python/flatted.py
-# ISC License
-#
-# Copyright (c) 2018-2025, Andrea Giammarchi, @WebReflection
-#
-# Permission to use, copy, modify, and/or distribute this software for any
-# purpose with or without fee is hereby granted, provided that the above
-# copyright notice and this permission notice appear in all copies.
-#
-# THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
-# REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY
-# AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
-# INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
-# LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE
-# OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
-# PERFORMANCE OF THIS SOFTWARE.
+Found file: ./forgery_detection_service/app/scene.py
+import cv2
+import numpy as np
+from skimage.measure import shannon_entropy
 
-import json as _json
+def analyze_scene_complexity(gray_image):
+    entropy = shannon_entropy(gray_image)
+    edges = cv2.Canny(gray_image, 100, 200)
+    edge_density = np.count_nonzero(edges) / (edges.size + 1e-5)
+    
+    mode = "standard"
+    modifiers = {"floor_mult": 1.0, "suppression_mult": 1.0, "center_shift": 0.0}
 
-class _Known:
-    def __init__(self):
-        self.key = []
-        self.value = []
+    if entropy > 7.0 or edge_density > 0.15: # Nature
+        mode = "nature"
+        modifiers = {"floor_mult": 3.0, "suppression_mult": 2.0, "center_shift": 0.15}
+    elif entropy < 5.5 and edge_density < 0.05: # Synthetic
+        mode = "synthetic"
+        modifiers = {"floor_mult": 0.5, "suppression_mult": 0.5, "center_shift": -0.1}
 
-class _String:
-    def __init__(self, value):
-        self.value = value
+    return mode, modifiers, {"entropy": entropy, "edge_density": edge_density}
+-----------------------------
+Found file: ./forgery_detection_service/app/metadata.py
+import json, io, subprocess
+from PIL import Image, ExifTags
+def _clean(v): 
+    if isinstance(v,bytes): 
+        try: return v.decode('utf-8','ignore').strip().replace('\x00','')
+        except: return "binary"
+    return str(v).strip().replace('\x00','')
+def extract_image_metadata(cnt, fname):
+    meta={"filename":fname,"size":len(cnt),"software_detected":False,"exif":{}}
+    try:
+        p=Image.open(io.BytesIO(cnt)); meta.update({"width":p.width,"height":p.height,"format":p.format})
+        exif=p._getexif() or {result: "No se encontro metadata EXIF en el archivo"}
+        print (exif)
+        for k,v in exif.items():
+            key=ExifTags.TAGS.get(k,k); val=_clean(v); meta["exif"][str(key)]=val
+            if "adobe" in val.lower() or "photoshop" in val.lower(): meta["software_detected"]=True
+    except: pass
+    return meta
+def extract_video_metadata(path, sz):
+    m={"filename":path,"size":sz}; 
+    try: 
+        o=subprocess.check_output(f"ffprobe -v quiet -print_format json -show_format -show_streams \"{path}\"",shell=True).decode('utf-8','ignore').replace('\x00','')
+        d=json.loads(o); m.update(d.get("format",{}))
+    except: pass
+    return m
+-----------------------------
+Found file: ./forgery_detection_service/reproduce_issue.py
+import requests
+import base64
+import time
+import json
+import sys
+import os
 
+SERVER_URL = "http://localhost:8000"
 
-def _array_keys(value):
-    keys = []
-    i = 0
-    for _ in value:
-        keys.append(i)
-        i += 1
-    return keys
-
-def _object_keys(value):
-    keys = []
-    for key in value:
-        keys.append(key)
-    return keys
-
-def _is_array(value):
-    return isinstance(value, (list, tuple))
-
-def _is_object(value):
-    return isinstance(value, dict)
-
-def _is_string(value):
-    return isinstance(value, str)
-
-def _index(known, input, value):
-    input.append(value)
-    index = str(len(input) - 1)
-    known.key.append(value)
-    known.value.append(index)
-    return index
-
-def _loop(keys, input, known, output):
-    for key in keys:
-        value = output[key]
-        if isinstance(value, _String):
-            _ref(key, input[int(value.value)], input, known, output)
-
-    return output
-
-def _ref(key, value, input, known, output):
-    if _is_array(value) and value not in known:
-        known.append(value)
-        value = _loop(_array_keys(value), input, known, value)
-    elif _is_object(value) and value not in known:
-        known.append(value)
-        value = _loop(_object_keys(value), input, known, value)
-
-    output[key] = value
-
-def _relate(known, input, value):
-    if _is_string(value) or _is_array(value) or _is_object(value):
+def run_test():
+    print("--- 1. Generating Test Image ---")
+    if not os.path.exists("test_image.jpg"):
         try:
-            return known.value[known.key.index(value)]
-        except:
-            return _index(known, input, value)
+            import create_test_image
+            create_test_image.create_test_image()
+            print("Created test_image.jpg")
+        except ImportError:
+            print("Could not import create_test_image. using dummy.")
+            with open("test_image.jpg", "wb") as f:
+                f.write(os.urandom(1024)) # Junk
 
-    return value
+    with open("test_image.jpg", "rb") as f:
+        img_bytes = f.read()
+        b64_data = base64.b64encode(img_bytes).decode('utf-8')
+        print(f"Image size: {len(img_bytes)} bytes")
 
-def _transform(known, input, value):
-    if _is_array(value):
-        output = []
-        for val in value:
-            output.append(_relate(known, input, val))
-        return output
+    print("--- 2. Submitting Job ---")
+    payload = {
+        "input_data": b64_data,
+        "is_url": False
+    }
+    
+    try:
+        res = requests.post(f"{SERVER_URL}/submit_job", json=payload)
+        res.raise_for_status()
+        job_data = res.json()
+        job_id = job_data["job_id"]
+        print(f"Job ID: {job_id}")
+    except Exception as e:
+        print(f"Submission failed: {e}")
+        return
 
-    if _is_object(value):
-        obj = {}
-        for key in value:
-            obj[key] = _relate(known, input, value[key])
-        return obj
+    print("--- 3. Polling Status ---")
+    for i in range(20):
+        time.sleep(1)
+        try:
+            res = requests.get(f"{SERVER_URL}/status/{job_id}")
+            res.raise_for_status()
+            status = res.json()
+            s = status["status"]
+            print(f"Status: {s}")
+            
+            if s == "completed":
+                print("Job Completed!")
+                result = status.get("result", {})
+                print(json.dumps(result, indent=2)[:500] + "...")
+                
+                # Check for QR Code URL (or any URL)
+                frames = result.get("frames", [])
+                if frames:
+                    orig_url = frames[0].get("original_frame")
+                    print(f"\nOriginal Frame URL: {orig_url}")
+                    
+                    if orig_url and orig_url.startswith("http"):
+                        # Fetch the image to see what it is
+                        print(f"Fetching result image from {orig_url}...")
+                        img_res = requests.get(orig_url)
+                        if img_res.status_code == 200:
+                            print(f"Image fetched successfully. Size: {len(img_res.content)} bytes.")
+                            with open("downloaded_result.jpg", "wb") as f:
+                                f.write(img_res.content)
+                            print("Saved to downloaded_result.jpg")
+                        else:
+                            print(f"Failed to fetch image: {img_res.status_code}")
+                return
+            elif s == "failed":
+                print(f"Job Failed: {status.get('error')}")
+                return
+        except Exception as e:
+            print(f"Polling failed: {e}")
+            
+    print("Timeout waiting for job.")
 
-    return value
+if __name__ == "__main__":
+    run_test()
+-----------------------------
+Found file: ./forgery_detection_service/run_debug.sh
+#!/bin/bash
 
-def _wrap(value):
-    if _is_string(value):
-        return _String(value)
+# 1. Setup Environment
+echo "Creating Debug Venv..."
+python3 -m venv venv_debug
+source venv_debug/bin/activate
 
-    if _is_array(value):
-        i = 0
-        for val in value:
-            value[i] = _wrap(val)
-            i += 1
+echo "Installing Dependencies..."
+pip install fastapi uvicorn requests python-multipart numpy opencv-python-headless sqlalchemy boto3 types-requests pydantic
 
-    elif _is_object(value):
-        for key in value:
-            value[key] = _wrap(value[key])
+# 2. Start Server
+echo "Starting Server..."
+export R2_ACCOUNT_ID="dummy"
+export R2_ACCESS_KEY_ID="dummy"
+export R2_SECRET_ACCESS_KEY="dummy"
+export R2_BUCKET_NAME="dummy"
+export R2_PUBLIC_URL="http://localhost:8000/static" # Force fallback to use local static
+# We need to ensure storage.py uses fallback if R2 env vars are present but client fails, 
+# or we just rely on the fallback logic I added.
 
-    return value
+nohup uvicorn app.main:app --port 8001 > server.log 2>&1 &
+SERVER_PID=$!
+echo "Server PID: $SERVER_PID"
 
-def parse(value, *args, **kwargs):
-    json = _json.loads(value, *args, **kwargs)
-    wrapped = []
-    for value in json:
-        wrapped.append(_wrap(value))
+# Wait for server
+sleep 5
 
-    input = []
-    for value in wrapped:
-        if isinstance(value, _String):
-            input.append(value.value)
-        else:
-            input.append(value)
+# 3. Run Test
+echo "Running Reproduction Script..."
+cat << 'EOF' > debug_script.py
+import requests, base64, time, json, os
+import cv2
+import numpy as np
 
-    value = input[0]
+# Create a simple red image
+img = np.zeros((100, 100, 3), dtype=np.uint8)
+img[:] = [0, 0, 255] # Red (BGR)
+success, buf = cv2.imencode('.jpg', img)
+b64_data = base64.b64encode(buf).decode('utf-8')
 
-    if _is_array(value):
-        return _loop(_array_keys(value), input, [value], value)
+print(f"Sending Image. Length: {len(b64_data)}")
 
-    if _is_object(value):
-        return _loop(_object_keys(value), input, [value], value)
+try:
+    res = requests.post("http://localhost:8001/submit_job", json={"input_data": b64_data, "is_url": False})
+    print(f"Submit Response: {res.text}")
+    if res.status_code != 200: exit(1)
+    
+    job_id = res.json()["job_id"]
+    print(f"Job ID: {job_id}")
+    
+    for i in range(10):
+        time.sleep(1)
+        r = requests.get(f"http://localhost:8001/status/{job_id}")
+        s = r.json()
+        print(f"Status: {s['status']}")
+        if s['status'] == 'completed':
+            print("Result:", json.dumps(s['result'], indent=2))
+            break
+        if s['status'] == 'failed':
+            print("Failed:", s.get('error'))
+            break
+except Exception as e:
+    print(f"Error: {e}")
 
-    return value
+EOF
 
+python debug_script.py
 
-def stringify(value, *args, **kwargs):
-    known = _Known()
-    input = []
-    output = []
-    i = int(_index(known, input, value))
-    while i < len(input):
-        output.append(_transform(known, input, input[i]))
-        i += 1
-    return _json.dumps(output, *args, **kwargs)
+# 4. Stop Server & Show Logs
+kill $SERVER_PID
+echo "---------------- SERVER LOGS ----------------"
+cat server.log
+-----------------------------
+Found file: ./forgery_detection_service/docker_test.sh
+#!/bin/bash
+# Run tests inside Docker Compose environment
+
+set -e
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m' # No Color
+
+print_header() {
+    echo -e "\n${BLUE}========================================${NC}"
+    echo -e "${BLUE}$1${NC}"
+    echo -e "${BLUE}========================================${NC}\n"
+}
+
+print_success() {
+    echo -e "${GREEN}✓ $1${NC}"
+}
+
+print_error() {
+    echo -e "${RED}✗ $1${NC}"
+}
+
+print_info() {
+    echo -e "${YELLOW}ℹ $1${NC}"
+}
+
+# Check if docker-compose is available
+if ! command -v docker-compose &> /dev/null && ! command -v docker &> /dev/null; then
+    print_error "Docker or docker-compose is not installed"
+    exit 1
+fi
+
+# Use docker compose (v2) or docker-compose (v1)
+if docker compose version &> /dev/null; then
+    DOCKER_COMPOSE="docker compose"
+else
+    DOCKER_COMPOSE="docker-compose"
+fi
+
+print_header "Forgery Detection API - Docker Tests"
+
+# Parse arguments
+COMMAND="${1:-run}"
+
+case "$COMMAND" in
+    run)
+        print_info "Starting services and running tests..."
+
+        # Start main services
+        print_info "Starting forgery-detector and database..."
+        $DOCKER_COMPOSE up -d forgery-detector db
+
+        # Wait a bit for services to initialize
+        echo -e "\n${YELLOW}Waiting for services to initialize...${NC}"
+        sleep 5
+
+        # Check if services are healthy
+        if ! $DOCKER_COMPOSE ps | grep -q "forgery-detector.*running"; then
+            print_error "forgery-detector service is not running"
+            $DOCKER_COMPOSE logs forgery-detector
+            exit 1
+        fi
+
+        print_success "Services are running"
+
+        # Create test results directory
+        mkdir -p test_results
+
+        # Run tests
+        print_info "Running test container..."
+        $DOCKER_COMPOSE --profile test run --rm tester
+
+        TEST_EXIT_CODE=$?
+
+        if [ $TEST_EXIT_CODE -eq 0 ]; then
+            print_success "All tests passed!"
+        else
+            print_error "Some tests failed (exit code: $TEST_EXIT_CODE)"
+        fi
+
+        # Show test results location
+        if [ -d "test_results" ] && [ "$(ls -A test_results)" ]; then
+            print_info "Test results saved to: ./test_results/"
+            ls -lh test_results/
+        fi
+
+        exit $TEST_EXIT_CODE
+        ;;
+
+    logs)
+        print_info "Showing logs..."
+        $DOCKER_COMPOSE logs -f forgery-detector
+        ;;
+
+    stop)
+        print_info "Stopping services..."
+        $DOCKER_COMPOSE --profile test down
+        print_success "Services stopped"
+        ;;
+
+    clean)
+        print_info "Cleaning up services and volumes..."
+        $DOCKER_COMPOSE --profile test down -v
+        rm -rf test_results
+        print_success "Cleanup complete"
+        ;;
+
+    shell)
+        print_info "Opening shell in test container..."
+        $DOCKER_COMPOSE --profile test run --rm --entrypoint /bin/bash tester
+        ;;
+
+    quick)
+        print_info "Running quick test (without full cleanup)..."
+
+        # Check if services are already running
+        if ! $DOCKER_COMPOSE ps | grep -q "forgery-detector.*running"; then
+            print_info "Starting services..."
+            $DOCKER_COMPOSE up -d forgery-detector db
+            sleep 5
+        else
+            print_success "Services already running"
+        fi
+
+        # Run tests
+        mkdir -p test_results
+        $DOCKER_COMPOSE --profile test run --rm tester
+        ;;
+
+    build)
+        print_info "Building containers..."
+        $DOCKER_COMPOSE build forgery-detector
+        $DOCKER_COMPOSE --profile test build tester
+        print_success "Build complete"
+        ;;
+
+    status)
+        print_info "Service status:"
+        $DOCKER_COMPOSE ps
+        echo ""
+        print_info "Networks:"
+        docker network ls | grep forgery || echo "No forgery networks found"
+        ;;
+
+    help|--help|-h)
+        cat << EOF
+Usage: $0 [COMMAND]
+
+Commands:
+    run       Start services and run full test suite (default)
+    quick     Run tests on already-running services
+    logs      Show forgery-detector logs
+    stop      Stop all services
+    clean     Stop services and remove volumes
+    shell     Open bash shell in test container
+    build     Build Docker images
+    status    Show service status
+    help      Show this help message
+
+Examples:
+    $0                # Run full test suite
+    $0 quick          # Quick test (services already running)
+    $0 logs           # View service logs
+    $0 clean          # Clean up everything
+
+Notes:
+    - Tests run inside Docker network with service name 'forgery-detector'
+    - Test results are saved to ./test_results/
+    - Services are accessible at http://localhost:9000 from host
+
+EOF
+        exit 0
+        ;;
+
+    *)
+        print_error "Unknown command: $COMMAND"
+        echo "Run '$0 help' for usage information"
+        exit 1
+        ;;
+esac
 -----------------------------
 Found file: ./forgery_detection_service/create_test_image.py
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
+import random
 
-def create_test_image(path="test_image.jpg"):
-    """Creates a simple test image with a diagonal line."""
-    img = Image.new('RGB', (100, 100), color = 'white')
+def create_test_image(path="test_image.jpg", size=(800, 600)):
+    """Creates a realistic test image with shapes, colors, and text."""
+    img = Image.new('RGB', size, color='skyblue')
     draw = ImageDraw.Draw(img)
-    draw.line((0, 0, 100, 100), fill='black', width=5)
-    draw.line((0, 100, 100, 0), fill='red', width=5)
-    img.save(path, 'jpeg')
+
+    # Draw background gradient effect
+    for y in range(size[1]):
+        color_val = int(135 + (y / size[1]) * 120)
+        draw.line([(0, y), (size[0], y)], fill=(135, color_val, 235))
+
+    # Draw a "ground"
+    draw.rectangle([(0, size[1]//2), size], fill='lightgreen')
+
+    # Draw some geometric shapes
+    draw.ellipse([(50, 50), (200, 200)], fill='yellow', outline='orange', width=5)
+    draw.rectangle([(250, 100), (450, 300)], fill='red', outline='darkred', width=5)
+    draw.polygon([(550, 250), (650, 100), (750, 250)], fill='blue', outline='darkblue', width=5)
+
+    # Add some random shapes for complexity
+    for _ in range(10):
+        x1, y1 = random.randint(0, size[0]-50), random.randint(0, size[1]-50)
+        x2, y2 = x1 + random.randint(30, 80), y1 + random.randint(30, 80)
+        color = (random.randint(100, 255), random.randint(100, 255), random.randint(100, 255))
+        draw.ellipse([(x1, y1), (x2, y2)], fill=color, outline='black', width=2)
+
+    # Add text
+    try:
+        draw.text((size[0]//2 - 100, size[1] - 100), "Test Image", fill='black')
+    except:
+        pass  # Font might not be available
+
+    # Save with JPEG compression (realistic scenario)
+    img.save(path, 'JPEG', quality=90)
+    print(f"Created test image: {path} ({size[0]}x{size[1]})")
 
 if __name__ == "__main__":
     create_test_image()
+    create_test_image("test_image_small.jpg", (400, 300))
+    create_test_image("test_image_large.jpg", (1920, 1080))
+-----------------------------
+Found file: ./forgery_detection_service/test_endpoint.sh
+#!/bin/bash
+
+# Activate virtual environment
+source test_venv_check/bin/activate
+
+# Generate the test image
+python create_test_image.py
+
+# Base64 encode the image
+IMAGE_B64=$(base64 -i test_image.jpg)
+
+# Create the JSON payload
+JSON_PAYLOAD="{\"image\": \"$IMAGE_B64\"}"
+
+# Send the request to the server
+curl -v -X POST -H "Content-Type: application/json" -d "$JSON_PAYLOAD" http://localhost:8000/detect
+-----------------------------
+Found file: ./forgery_detection_service/configure_node.sh
+#!/bin/bash
+
+# Function to prompt for input with validation
+prompt_input() {
+    local prompt_text="$1"
+    local variable_name="$2"
+    local valid_options="$3"
+
+    while true; do
+        read -p "$prompt_text" input
+        if [[ -n "$valid_options" ]]; then
+            if [[ "$valid_options" == *"$input"* ]]; then
+                eval $variable_name="'$input'"
+                break
+            else
+                echo "Invalid option. Please choose from: $valid_options"
+            fi
+        else
+            eval $variable_name="'$input'"
+            break
+        fi
+    done
+}
+
+echo "Welcome to the Node Configurator"
+echo "--------------------------------"
+
+# 1. Select Node Type
+echo "Select Node Type:"
+echo "1) API Only"
+echo "2) API + Frontend"
+prompt_input "Enter your choice (1/2): " node_type_choice "1 2"
+
+if [ "$node_type_choice" == "1" ]; then
+    NODE_TYPE="api_only"
+else
+    NODE_TYPE="full_stack"
+fi
+
+# 2. Select Protocol
+echo "Select Protocol:"
+echo "1) HTTP"
+echo "2) HTTPS"
+prompt_input "Enter your choice (1/2): " protocol_choice "1 2"
+
+if [ "$protocol_choice" == "1" ]; then
+    PROTOCOL="http"
+else
+    PROTOCOL="https"
+fi
+
+# 3. Get SSL details if HTTPS
+if [ "$PROTOCOL" == "https" ]; then
+    while true; do
+        read -p "Enter full path to SSL Certificate (e.g., fullchain.pem): " SSL_CERT
+        if [ -f "$SSL_CERT" ]; then
+            break
+        else
+            echo "File not found: $SSL_CERT"
+        fi
+    done
+
+    while true; do
+        read -p "Enter full path to SSL Key (e.g., privkey.pem): " SSL_KEY
+        if [ -f "$SSL_KEY" ]; then
+            break
+        else
+            echo "File not found: $SSL_KEY"
+        fi
+    done
+fi
+
+# Create nginx directory if not exists
+mkdir -p nginx
+
+# --- Generate nginx.conf ---
+echo "Generating nginx/nginx.conf..."
+
+cat > nginx/nginx.conf <<EOF
+events {}
+
+http {
+    client_max_body_size 100M;
+    client_max_body_size 100M;
+    server {
+EOF
+
+if [ "$PROTOCOL" == "https" ]; then
+    cat >> nginx/nginx.conf <<EOF
+        listen 443 ssl;
+        server_name localhost;
+
+        ssl_certificate /etc/nginx/certs/cert.pem;
+        ssl_certificate_key /etc/nginx/certs/key.pem;
+EOF
+else
+    cat >> nginx/nginx.conf <<EOF
+        listen 80;
+        server_name localhost;
+EOF
+fi
+
+if [ "$NODE_TYPE" == "api_only" ]; then
+    # API Only: Root routes to API
+    cat >> nginx/nginx.conf <<EOF
+        location / {
+            proxy_pass http://forgery-detector:8000;
+            proxy_set_header Host \$host;
+            proxy_set_header X-Real-IP \$remote_addr;
+            proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto \$scheme;
+        }
+    }
+}
+EOF
+else
+    # Full Stack: /api routes to API, / routes to Frontend
+    cat >> nginx/nginx.conf <<EOF
+        location /api {
+            proxy_pass http://forgery-detector:8000;
+            proxy_set_header Host \$host;
+            proxy_set_header X-Real-IP \$remote_addr;
+            proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto \$scheme;
+        }
+
+        location / {
+            proxy_pass http://frontend:5173;
+            proxy_set_header Host \$host;
+            proxy_set_header X-Real-IP \$remote_addr;
+            proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto \$scheme;
+            proxy_http_version 1.1;
+            proxy_set_header Upgrade \$http_upgrade;
+            proxy_set_header Connection "upgrade";
+        }
+    }
+}
+EOF
+fi
+
+# --- Generate docker-compose.yml ---
+echo "Generating docker-compose.yml..."
+
+cat > docker-compose.yml <<EOF
+version: '3.8'
+
+services:
+  forgery-detector:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: forgery-detector:latest
+    ports:
+      - "8000:8000"
+    networks:
+      - app-network
+
+EOF
+
+if [ "$NODE_TYPE" == "full_stack" ]; then
+    cat >> docker-compose.yml <<EOF
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    image: frontend:latest
+    ports:
+      - "5173:5173"
+    networks:
+      - app-network
+    command: npm run dev
+
+EOF
+fi
+
+# Nginx Service
+cat >> docker-compose.yml <<EOF
+  nginx:
+    image: nginx:latest
+EOF
+
+if [ "$PROTOCOL" == "https" ]; then
+    cat >> docker-compose.yml <<EOF
+    ports:
+      - "443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf
+      - $SSL_CERT:/etc/nginx/certs/cert.pem
+      - $SSL_KEY:/etc/nginx/certs/key.pem
+EOF
+else
+    cat >> docker-compose.yml <<EOF
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf
+EOF
+fi
+
+cat >> docker-compose.yml <<EOF
+    depends_on:
+      - forgery-detector
+EOF
+
+if [ "$NODE_TYPE" == "full_stack" ]; then
+    cat >> docker-compose.yml <<EOF
+      - frontend
+EOF
+fi
+
+cat >> docker-compose.yml <<EOF
+    networks:
+      - app-network
+
+networks:
+  app-network:
+    driver: bridge
+EOF
+
+echo "Configuration complete!"
+echo "Run 'docker-compose up --build -d' to start the services."
+-----------------------------
+Found file: ./forgery_detection_service/run_tests.sh
+#!/bin/bash
+# Comprehensive test runner for Forgery Detection API
+
+set -e
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m' # No Color
+
+# Configuration
+SERVER_URL="${SERVER_URL:-http://localhost:8000}"
+TIMEOUT=60
+
+print_header() {
+    echo -e "\n${BLUE}========================================${NC}"
+    echo -e "${BLUE}$1${NC}"
+    echo -e "${BLUE}========================================${NC}\n"
+}
+
+print_success() {
+    echo -e "${GREEN}✓ $1${NC}"
+}
+
+print_error() {
+    echo -e "${RED}✗ $1${NC}"
+}
+
+print_info() {
+    echo -e "${YELLOW}ℹ $1${NC}"
+}
+
+check_dependencies() {
+    print_header "Checking Dependencies"
+
+    if ! command -v python3 &> /dev/null; then
+        print_error "python3 is not installed"
+        exit 1
+    fi
+    print_success "python3 found: $(python3 --version)"
+
+    if ! python3 -c "import requests" 2> /dev/null; then
+        print_error "requests module not found"
+        print_info "Install with: pip install requests"
+        exit 1
+    fi
+    print_success "requests module found"
+
+    if ! python3 -c "import PIL" 2> /dev/null; then
+        print_error "PIL/Pillow module not found"
+        print_info "Install with: pip install pillow"
+        exit 1
+    fi
+    print_success "Pillow module found"
+}
+
+check_server() {
+    print_header "Checking Server"
+
+    if curl -s -o /dev/null -w "%{http_code}" "$SERVER_URL/docs" | grep -q "200"; then
+        print_success "Server is running at $SERVER_URL"
+        return 0
+    else
+        print_error "Server is not accessible at $SERVER_URL"
+        print_info "Start the server with: docker-compose up"
+        print_info "Or set SERVER_URL: export SERVER_URL=http://your-server:8000"
+        return 1
+    fi
+}
+
+generate_test_images() {
+    print_header "Generating Test Images"
+
+    if [ ! -f "test_image.jpg" ]; then
+        print_info "Creating test images..."
+        python3 create_test_image.py
+        if [ $? -eq 0 ]; then
+            print_success "Test images created"
+        else
+            print_error "Failed to create test images"
+            return 1
+        fi
+    else
+        print_success "Test images already exist"
+    fi
+}
+
+run_python_tests() {
+    print_header "Running Python Test Suite"
+
+    if [ -f "test_api.py" ]; then
+        python3 test_api.py
+        return $?
+    else
+        print_error "test_api.py not found"
+        return 1
+    fi
+}
+
+run_quick_curl_test() {
+    print_header "Quick cURL Test"
+
+    print_info "Submitting test job..."
+
+    # Check if test image exists
+    if [ ! -f "test_image.jpg" ]; then
+        print_error "test_image.jpg not found"
+        return 1
+    fi
+
+    # Submit job
+    RESPONSE=$(curl -s -X POST "$SERVER_URL/submit_job" \
+        -H "Content-Type: application/json" \
+        -d "{\"input_data\": \"$(base64 -i test_image.jpg)\", \"is_url\": false}")
+
+    JOB_ID=$(echo "$RESPONSE" | python3 -c "import sys, json; print(json.load(sys.stdin).get('job_id', ''))" 2>/dev/null)
+
+    if [ -z "$JOB_ID" ]; then
+        print_error "Failed to submit job"
+        echo "Response: $RESPONSE"
+        return 1
+    fi
+
+    print_success "Job submitted: $JOB_ID"
+
+    # Poll status
+    print_info "Polling job status..."
+    MAX_ATTEMPTS=30
+    ATTEMPT=0
+
+    while [ $ATTEMPT -lt $MAX_ATTEMPTS ]; do
+        ATTEMPT=$((ATTEMPT + 1))
+
+        STATUS_RESPONSE=$(curl -s "$SERVER_URL/status/$JOB_ID")
+        STATUS=$(echo "$STATUS_RESPONSE" | python3 -c "import sys, json; print(json.load(sys.stdin).get('status', ''))" 2>/dev/null)
+
+        print_info "Attempt $ATTEMPT/$MAX_ATTEMPTS: Status = $STATUS"
+
+        if [ "$STATUS" = "completed" ]; then
+            print_success "Job completed!"
+            echo "$STATUS_RESPONSE" | python3 -m json.tool | head -50
+            return 0
+        elif [ "$STATUS" = "failed" ]; then
+            print_error "Job failed"
+            echo "$STATUS_RESPONSE" | python3 -m json.tool
+            return 1
+        fi
+
+        sleep 2
+    done
+
+    print_error "Timeout waiting for job completion"
+    return 1
+}
+
+show_usage() {
+    cat << EOF
+Usage: $0 [COMMAND]
+
+Commands:
+    full        Run full Python test suite (default)
+    quick       Run quick cURL test
+    check       Check dependencies and server only
+    images      Generate test images only
+    help        Show this help message
+
+Environment Variables:
+    SERVER_URL  API server URL (default: http://localhost:8000)
+    TIMEOUT     Test timeout in seconds (default: 60)
+
+Examples:
+    $0                              # Run full test suite
+    $0 quick                         # Run quick cURL test
+    SERVER_URL=http://prod:8000 $0  # Test against different server
+    $0 check                         # Check setup only
+
+EOF
+}
+
+main() {
+    COMMAND="${1:-full}"
+
+    case "$COMMAND" in
+        full)
+            check_dependencies
+            if ! check_server; then
+                exit 1
+            fi
+            generate_test_images
+            run_python_tests
+            exit $?
+            ;;
+        quick)
+            check_dependencies
+            if ! check_server; then
+                exit 1
+            fi
+            generate_test_images
+            run_quick_curl_test
+            exit $?
+            ;;
+        check)
+            check_dependencies
+            check_server
+            exit $?
+            ;;
+        images)
+            generate_test_images
+            exit $?
+            ;;
+        help|--help|-h)
+            show_usage
+            exit 0
+            ;;
+        *)
+            print_error "Unknown command: $COMMAND"
+            show_usage
+            exit 1
+            ;;
+    esac
+}
+
+# Run main function
+main "$@"
+-----------------------------
+Found file: ./forgery_detection_service/test_pipeline.py
+#!/usr/bin/env python3
+"""
+Simple pipeline test to verify job processing works end-to-end
+"""
+
+import requests
+import base64
+import time
+import sys
+import os
+
+SERVER_URL = os.getenv("SERVER_URL", "http://localhost:9000")
+
+def test_pipeline():
+    print("=" * 60)
+    print("PIPELINE TEST")
+    print("=" * 60)
+
+    # 1. Create test image
+    print("\n[1/5] Creating test image...")
+    try:
+        import create_test_image
+        create_test_image.create_test_image()
+        print("✓ Test image created")
+    except Exception as e:
+        print(f"✗ Failed to create test image: {e}")
+        return False
+
+    # 2. Encode image
+    print("\n[2/5] Encoding image to base64...")
+    try:
+        with open("test_image.jpg", "rb") as f:
+            img_bytes = f.read()
+            b64_data = base64.b64encode(img_bytes).decode('utf-8')
+        print(f"✓ Image encoded ({len(img_bytes)} bytes)")
+    except Exception as e:
+        print(f"✗ Failed to encode image: {e}")
+        return False
+
+    # 3. Submit job
+    print("\n[3/5] Submitting job...")
+    try:
+        response = requests.post(
+            f"{SERVER_URL}/submit_job",
+            json={"input_data": b64_data, "is_url": False},
+            timeout=10
+        )
+        response.raise_for_status()
+        job_data = response.json()
+        job_id = job_data.get("job_id")
+        print(f"✓ Job submitted: {job_id}")
+    except Exception as e:
+        print(f"✗ Failed to submit job: {e}")
+        return False
+
+    # 4. Poll status
+    print("\n[4/5] Polling job status...")
+    max_attempts = 60
+    for attempt in range(1, max_attempts + 1):
+        try:
+            response = requests.get(f"{SERVER_URL}/status/{job_id}", timeout=5)
+            response.raise_for_status()
+            status_data = response.json()
+            status = status_data.get("status")
+
+            print(f"  Attempt {attempt}/{max_attempts}: {status}")
+
+            if status == "completed":
+                print("✓ Job completed!")
+                result = status_data.get("result")
+
+                # Check result structure
+                if isinstance(result, list) and len(result) > 0:
+                    frame = result[0]
+                    insights = frame.get("insights", [])
+                    print(f"  - Insights: {len(insights)}")
+                    print(f"  - Max score: {frame.get('max_score')}")
+                    print(f"  - Original frame: {frame.get('original_frame')}")
+
+                    # List all insights
+                    for insight in insights:
+                        algo = insight.get("algo", "Unknown")
+                        itype = insight.get("type", "unknown")
+                        value = insight.get("value", "N/A")
+                        print(f"    • {algo} ({itype}): {value}")
+
+                return True
+            elif status == "failed":
+                error = status_data.get("error", "Unknown error")
+                print(f"✗ Job failed: {error}")
+                return False
+            elif status == "processing":
+                progress = status_data.get("progress")
+                if progress:
+                    print(f"    Progress: {progress}")
+
+            time.sleep(2)
+        except Exception as e:
+            print(f"  Error polling: {e}")
+            time.sleep(2)
+
+    print(f"✗ Timeout after {max_attempts * 2} seconds")
+    return False
+
+if __name__ == "__main__":
+    print(f"Testing server at: {SERVER_URL}\n")
+
+    # Check server health
+    try:
+        response = requests.get(f"{SERVER_URL}/docs", timeout=5)
+        if response.status_code == 200:
+            print("✓ Server is accessible")
+        else:
+            print(f"✗ Server returned {response.status_code}")
+            sys.exit(1)
+    except Exception as e:
+        print(f"✗ Cannot connect to server: {e}")
+        print(f"   Make sure server is running at {SERVER_URL}")
+        sys.exit(1)
+
+    # Run test
+    success = test_pipeline()
+
+    print("\n" + "=" * 60)
+    if success:
+        print("✓ PIPELINE TEST PASSED")
+        print("=" * 60)
+        sys.exit(0)
+    else:
+        print("✗ PIPELINE TEST FAILED")
+        print("=" * 60)
+        sys.exit(1)
+-----------------------------
+Found file: ./forgery_detection_service/patch.sh
+#!/bin/bash
+
+echo "---------------------------------------------------"
+echo "🛠️ ADDING METADATA FALLBACKS & ARTIFACT DATA"
+echo "---------------------------------------------------"
+
+# 1. UPDATE METADATA.PY
+echo "📝 Rewriting app/metadata.py..."
+cat << 'EOF' > forgery_detection_service/app/metadata.py
+import json
+import io
+import subprocess
+import piexif
+import os
+import datetime
+from PIL import Image
+
+def _clean(v):
+    if isinstance(v, bytes):
+        try:
+            return v.decode('utf-8', 'ignore').strip().replace('\x00', '')
+        except:
+            return "binary_data"
+    return str(v).strip().replace('\x00', '')
+
+def extract_image_metadata(image_bytes, filename):
+    meta = {
+        "filename": filename,
+        "size": len(image_bytes),
+        "software_detected": False,
+        "exif": {}
+    }
+    has_exif = False
+    try:
+        p = Image.open(io.BytesIO(image_bytes))
+        meta.update({"width": p.width, "height": p.height, "format": p.format})
+        
+        exif_dict = piexif.load(p.info.get('exif', b''))
+        if exif_dict:
+            has_exif = True
+            for ifd_name in exif_dict:
+                if ifd_name == "thumbnail": continue
+                for tag, value in exif_dict[ifd_name].items():
+                    if tag in piexif.TAGS.get(ifd_name, {}):
+                        tag_name = piexif.TAGS[ifd_name][tag]["name"]
+                        cleaned_value = _clean(value)
+                        meta["exif"][tag_name] = cleaned_value
+                        if isinstance(cleaned_value, str) and ("adobe" in cleaned_value.lower() or "photoshop" in cleaned_value.lower()):
+                            meta["software_detected"] = True
+    except Exception:
+        pass # Ignore if no EXIF data, but don't crash
+        
+    # --- FALLBACK LOGIC ---
+    if not has_exif:
+        meta['exif']['Info'] = "No EXIF data found in file."
+        try:
+            # Create a temporary file to get OS-level metadata
+            temp_path = f"/tmp/meta_{os.urandom(8).hex()}"
+            with open(temp_path, 'wb') as f:
+                f.write(image_bytes)
+            
+            stat = os.stat(temp_path)
+            meta['exif']['File_Modified_Date'] = datetime.datetime.fromtimestamp(stat.st_mtime).isoformat()
+            
+            os.remove(temp_path)
+        except:
+            pass
+            
+    return meta
+
+def extract_video_metadata(path, sz):
+    m={"filename":path,"size":sz}
+    try: 
+        o=subprocess.check_output(f"ffprobe -v quiet -print_format json -show_format -show_streams \"{path}\"",shell=True).decode('utf-8','ignore').replace('\x00','')
+        d=json.loads(o); m.update(d.get("format",{}))
+    except: pass
+    return m
+EOF
+
+# 2. VERIFY MAIN.PY IS CORRECT (NO CHANGES NEEDED, just verification)
+# The existing app/main.py already correctly passes the `meta` object.
+# insights=[{"algo":"Metadatos","type":"metadata","value":"Info","data":{**meta,**scn},"original":src_url}]
+# This will now include the fallback fields.
+
+echo "✅ Metadata fallback logic applied."
+echo "🔄 Restarting container..."
+docker compose down -v
+docker system prune -a
+docker compose build --no-cache
+
+
+-----------------------------
+Found file: ./forgery_detection_service/run.sh
+#!/bin/bash
+echo "Starting Docker Container using docker-compose..."
+docker compose up --build 
+-----------------------------
+Found file: ./forgery_detection_service/setup.sh
+#!/bin/bash
+
+echo "---------------------------------------------------"
+echo "🏭 RECONSTRUCTING IMAGE NODE (FIXED DEPS)"
+echo "---------------------------------------------------"
+
+# 1. PREPARE DIRECTORY
+rm -rf app
+mkdir -p app
+
+# 2. REQUIREMENTS
+cat << 'EOF' > requirements.txt
+fastapi==0.95.1
+uvicorn==0.22.0
+sqlalchemy==2.0.12
+psycopg2-binary==2.9.6
+python-multipart==0.0.6
+requests==2.28.2
+boto3==1.26.115
+numpy==1.24.3
+opencv-python-headless==4.7.0.72
+scikit-image==0.20.0
+scipy==1.10.1
+Pillow==9.5.0
+pywavelets==1.4.1
+ultralytics==8.0.196
+EOF
+
+# 3. DOCKERFILE (Fixed Package Name)
+cat << 'EOF' > Dockerfile
+FROM python:3.10-slim
+
+# Install system dependencies for OpenCV & YOLO
+# 'libgl1' replaces 'libgl1-mesa-glx' in newer Debian versions
+RUN apt-get update && apt-get install -y \
+    libgl1 \
+    libglib2.0-0 \
+    wget \
+    gnupg \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+
+CMD ["sh", "-c", "python3 -m app.migrate_db && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+EOF
+
+# 4. DOCKER COMPOSE
+cat << 'EOF' > docker-compose.yml
+services:
+  forgery-detector:
+    build: .
+    ports: ["8000:8000"]
+    environment:
+      - DATABASE_URL=${DATABASE_URL:-postgresql://postgres:postgres@db:5432/forgery_db}
+      - R2_ACCOUNT_ID=${R2_ACCOUNT_ID}
+      - R2_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID}
+      - R2_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY}
+      - R2_BUCKET_NAME=${R2_BUCKET_NAME}
+      - R2_PUBLIC_URL=${R2_PUBLIC_URL}
+    depends_on: [db]
+    volumes:
+      - /tmp/uploads:/tmp/uploads
+
+  db:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-postgres}
+      POSTGRES_DB: forgery_db
+    volumes: [postgres_data:/var/lib/postgresql/data]
+    
+volumes:
+  postgres_data:
+EOF
+
+# 5. CONFIG
+cat << 'EOF' > app/config.py
+ALGO_PARAMS = {
+    "common": { "absolute_floor": 15.0, "sigmoid_sensitivity": 5.0, "sigmoid_center": 0.7, "min_contrast": 0.2 },
+    "ela": { "quality_passes": [90, 95], "amplification": 20.0, "edge_suppression": 2.5, "blur_kernel": (19, 19), "sensitivity": 5.0, "center": 0.6 },
+    "noise": { "denoise_strength": 12, "blur_kernel": (55, 55), "sensitivity": 6.0, "center": 0.6 },
+    "slic": { "n_segments": 150, "compactness": 30, "sigma": 3, "sensitivity": 5.0, "center": 0.5 },
+    "dct": { "blur_kernel": (31, 31), "sensitivity": 5.0, "center": 0.5 },
+    "frequency": { "high_pass": 20, "blur_kernel": (15, 15), "sensitivity": 8.0, "center": 0.4 },
+    "clone": { "min_distance": 80, "blur_kernel": (61, 61), "sensitivity": 10.0, "center": 0.3 },
+    "temporal": { "blur_kernel": (35, 35), "sensitivity": 5.0, "center": 0.4 }
+}
+EOF
+
+# 6. SCENE ANALYSIS
+cat << 'EOF' > app/scene.py
+import cv2
+import numpy as np
+from skimage.measure import shannon_entropy
+
+def analyze_scene_complexity(gray_image):
+    entropy = shannon_entropy(gray_image)
+    edges = cv2.Canny(gray_image, 100, 200)
+    edge_density = np.count_nonzero(edges) / (edges.size + 1e-5)
+    
+    mode = "standard"
+    modifiers = {"floor_mult": 1.0, "suppression_mult": 1.0, "center_shift": 0.0}
+
+    if entropy > 7.0 or edge_density > 0.15: # Nature
+        mode = "nature"
+        modifiers = {"floor_mult": 3.0, "suppression_mult": 2.0, "center_shift": 0.15}
+    elif entropy < 5.5 and edge_density < 0.05: # Synthetic
+        mode = "synthetic"
+        modifiers = {"floor_mult": 0.5, "suppression_mult": 0.5, "center_shift": -0.1}
+
+    return mode, modifiers, {"entropy": entropy, "edge_density": edge_density}
+EOF
+
+# 7. UTILITIES
+cat << 'EOF' > app/logger.py
+import logging, sys
+def get_logger(name):
+    l=logging.getLogger(name); l.setLevel(logging.INFO); h=logging.StreamHandler(sys.stdout); h.setFormatter(logging.Formatter('%(asctime)s-%(name)s-%(message)s')); l.addHandler(h); return l
+EOF
+cat << 'EOF' > app/database.py
+import os, datetime
+from sqlalchemy import create_engine, Column, String, Text, DateTime, JSON
+from sqlalchemy.orm import sessionmaker, declarative_base
+from app.logger import get_logger
+logger=get_logger("DB")
+DB_URL=os.getenv("DATABASE_URL")
+engine=create_engine(DB_URL); SessionLocal=sessionmaker(bind=engine); Base=declarative_base()
+class Job(Base): 
+    __tablename__="job_queue"
+    job_id=Column(String,primary_key=True); status=Column(String,default="queued")
+    created_at=Column(DateTime,default=datetime.datetime.utcnow); updated_at=Column(DateTime,default=datetime.datetime.utcnow,onupdate=datetime.datetime.utcnow)
+    result=Column(JSON); progress=Column(JSON); error=Column(Text)
+def create_job(job_id): db=SessionLocal();db.add(Job(job_id=job_id));db.commit();db.close()
+def update_job(job_id,s,res=None,err=None): db=SessionLocal();j=db.query(Job).filter_by(job_id=job_id).first(); (j.status,j.result,j.error)=(s,res,err) if j else None; db.commit(); db.close()
+def update_progress(job_id,step,pct): db=SessionLocal();j=db.query(Job).filter_by(job_id=job_id).first(); j.progress={"step":step,"percent":pct} if j else None; db.commit(); db.close()
+def get_job_status(job_id): db=SessionLocal();j=db.query(Job).filter_by(job_id=job_id).first();db.close(); return {"job_id":j.job_id,"status":j.status,"result":j.result,"progress":j.progress,"error":j.error} if j else None
+EOF
+cat << 'EOF' > app/migrate_db.py
+from app.database import Base,engine;import time
+if __name__=="__main__":
+    for _ in range(5):
+        try:Base.metadata.create_all(bind=engine);print("DB Ready");break
+        except:time.sleep(2)
+EOF
+
+# 8. STORAGE (R2)
+cat << 'EOF' > app/storage.py
+import boto3, os, cv2, base64, requests
+from app.logger import get_logger
+logger=get_logger("Storage")
+R2_ACC=os.getenv("R2_ACCOUNT_ID"); R2_KEY=os.getenv("R2_ACCESS_KEY_ID"); R2_SEC=os.getenv("R2_SECRET_ACCESS_KEY"); BUCKET=os.getenv("R2_BUCKET_NAME"); PUB=os.getenv("R2_PUBLIC_URL")
+def _client(): return boto3.client('s3', endpoint_url=f"https://{R2_ACC}.r2.cloudflarestorage.com", aws_access_key_id=R2_KEY, aws_secret_access_key=R2_SEC) if R2_ACC else None
+def download_input(src, is_url): 
+    if is_url: return requests.get(src, timeout=60).content
+    return base64.b64decode(src.split(',',1)[1] if ',' in src else src)
+def upload_file(path, job, name, ctype="application/octet-stream"):
+    c=_client(); k=f"jobs/{job}/{name}"
+    try: 
+        with open(path,"rb") as f: c.put_object(Bucket=BUCKET,Key=k,Body=f,ContentType=ctype)
+        return f"{PUB}/{k}"
+    except: return ""
+def save_visual_result(img, job, idx, name):
+    if img is None: return ""
+    success, buf = cv2.imencode('.jpg', img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    if not success: return ""
+    c=_client(); k=f"jobs/{job}/frame_{idx}/{name}.jpg"
+    try: c.put_object(Bucket=BUCKET,Key=k,Body=buf.tobytes(),ContentType='image/jpeg'); return f"{PUB}/{k}"
+    except: return ""
+EOF
+
+# 9. OBJECT DETECTION
+cat << 'EOF' > app/objects.py
+from ultralytics import YOLO
+from app.storage import save_visual_result
+import cv2
+_model=None
+def get_model(): global _model; _model = YOLO('yolov8n.pt') if not _model else _model; return _model
+def detect_and_crop(img, job, idx):
+    model=get_model(); res=model(img, verbose=False)
+    crops=[]
+    for r in res:
+        for box in r.boxes:
+            if float(box.conf[0])>0.4:
+                x1,y1,x2,y2=map(int,box.xyxy[0])
+                c_url=save_visual_result(img[y1:y2, x1:x2], job, idx, f"obj_{int(box.cls[0])}_{x1}")
+                if c_url: crops.append({"class":model.names[int(box.cls[0])],"url":c_url})
+    return crops[:5]
+def create_context_image(img, job, idx):
+    h,w=img.shape[:2]; s=512/max(h,w)
+    return save_visual_result(cv2.resize(img,(int(w*s),int(h*s))), job, idx, "context_512px")
+EOF
+
+# 10. ALGORITHMS
+cat << 'EOF' > app/algorithms.py
+import numpy as np; import cv2; from skimage.segmentation import slic; from skimage.util import img_as_float; from skimage import graph; from scipy.spatial.distance import euclidean; from PIL import Image; import io; import pywt; from app.config import ALGO_PARAMS
+
+def sigmoid_normalize(heatmap, params=None, raw_max=None, modifiers=None):
+    if heatmap is None: return np.zeros((10,10), float)
+    if not modifiers: modifiers={"floor_mult":1,"suppression_mult":1,"center_shift":0}
+    d=ALGO_PARAMS["common"]; sens=params.get("sensitivity",5) if params else 5
+    floor=d["absolute_floor"]*modifiers["floor_mult"]; center=d["sigmoid_center"]+modifiers["center_shift"]
+    heatmap=np.nan_to_num(heatmap,0); 
+    if raw_max is not None and raw_max<floor: return np.zeros_like(heatmap)
+    heatmap=np.maximum(heatmap-(np.median(heatmap)*modifiers["suppression_mult"]),0)
+    mn,mx=np.percentile(heatmap,5),np.percentile(heatmap,99)
+    if (mx-mn)<d["min_contrast"]: return np.zeros_like(heatmap)
+    norm=np.clip((heatmap-mn)/(mx-mn),0,1)
+    return 1/(1+np.exp(-sens*(norm-center)))
+
+def run_slic_detection(rgb,gray,p=None,mods=None):
+    if not p: p=ALGO_PARAMS["slic"]
+    try:
+        segs=slic(img_as_float(rgb),n_segments=p["n_segments"],compactness=p["compactness"],sigma=p["sigma"],start_label=1)
+        lab=cv2.cvtColor(rgb,cv2.COLOR_RGB2LAB); u=np.unique(segs)
+        if len(u)<2: return np.zeros_like(gray,float)
+        vals=np.zeros((u.max()+1,3)); 
+        for s in u: vals[s]=np.mean(lab[segs==s],axis=0)
+        rag=graph.RAG(segs); h=np.zeros(gray.shape,float)
+        for n in rag.nodes:
+            if n==0: continue
+            diffs=[np.linalg.norm(vals[n]-vals[x])/(np.linalg.norm(vals[n])+np.linalg.norm(vals[x])+1e-5) for x in rag.neighbors(n)]
+            if diffs: h[segs==n]=np.mean(diffs)
+        return sigmoid_normalize(h,p,modifiers=mods)
+    except: return np.zeros_like(gray,float)
+
+def run_ela_detection(pil,q=90,p=None,mods=None):
+    if not p: p=ALGO_PARAMS["ela"]
+    def diff(q):
+        b=io.BytesIO(); c=Image.new(pil.mode,pil.size); c.paste(pil); c.save(b,'JPEG',quality=q); b.seek(0); r=Image.open(b)
+        o=pil.convert('RGB'); r=r.convert('RGB')
+        return np.mean(np.abs(np.array(o).astype(float)-np.array(r).astype(float)), axis=2)
+    try:
+        accum=np.zeros_like(np.array(pil.convert('L')),float)
+        for q in p["quality_passes"]: accum+=diff(q)
+        avg=accum/len(p["quality_passes"]); raw=np.max(avg)
+        g=np.array(pil.convert('L')).astype(float); gx=cv2.Sobel(g,cv2.CV_64F,1,0); gy=cv2.Sobel(g,cv2.CV_64F,0,1); e=np.sqrt(gx**2+gy**2)
+        ew=p["edge_suppression"]*(np.mean(avg)/(np.mean(e)+1e-5))
+        sup=np.maximum(avg-(e*ew),0)
+        return sigmoid_normalize(cv2.GaussianBlur(sup,p["blur_kernel"],0)*p["amplification"]*5, p, raw_max=raw*p["amplification"], modifiers=mods)
+    except: return np.zeros((pil.size[1],pil.size[0]),float)
+
+def run_noise_detection(g,p=None,mods=None):
+    if not p: p=ALGO_PARAMS["noise"]
+    d=cv2.fastNlMeansDenoising(g,None,p["denoise_strength"],7,21)
+    res=cv2.absdiff(g,d).astype(float)
+    mu=cv2.blur(g.astype(float),(25,25)); mu2=cv2.blur(g.astype(float)**2,(25,25)); std=np.sqrt(np.abs(mu2-mu**2))
+    norm=res/(std+30.0); feat=cv2.GaussianBlur(norm,p["blur_kernel"],0)
+    return sigmoid_normalize(feat,p,raw_max=np.max(feat)*100,modifiers=mods)
+
+def run_frequency_analysis(g,p=None,mods=None):
+    if not p: p=ALGO_PARAMS["frequency"]
+    if mods and mods.get("floor_mult",1)>1.5: return np.zeros_like(g,float)
+    f=np.fft.fft2(g.astype(float)); s=np.fft.fftshift(f); m=20*np.log(np.abs(s)+1e-5)
+    r,c=g.shape; cr,cc=r//2,c//2; mask=p["high_pass"]; m[cr-mask:cr+mask,cc-mask:cc+mask]=0
+    b=cv2.GaussianBlur(m,(5,5),0); std=np.std(b); score=1.0 if std>0 and (np.max(b)/std)>7.0 else 0.0
+    return sigmoid_normalize(np.full(g.shape,score*255,float),p,modifiers=mods)
+
+def run_dct_analysis(g,p=None,mods=None):
+    if not p: p=ALGO_PARAMS["dct"]
+    h,w=g.shape; hc,wc=(h//8)*8,(w//8)*8; g=g[:hc,:wc]
+    rd=np.abs(g[8:,:]-g[:-8,:]); cd=np.abs(g[:,8:]-g[:,:-8])
+    gm=np.zeros_like(g,float); gm[8:,:]+=rd; gm[:,8:]+=cd
+    return sigmoid_normalize(cv2.GaussianBlur(gm,p["blur_kernel"],0),p,raw_max=np.max(gm),modifiers=mods)
+
+def run_copy_move_detection(img,p=None,mods=None):
+    if not p: p=ALGO_PARAMS["clone"]
+    orb=cv2.ORB_create(nfeatures=1500,scoreType=cv2.ORB_FAST_SCORE)
+    kp,des=orb.detectAndCompute(img,None); h=np.zeros(img.shape[:2],float)
+    if des is None or len(des)<5: return h
+    try:
+        matches=cv2.BFMatcher(cv2.NORM_HAMMING,crossCheck=False).knnMatch(des,des,k=2); count=0
+        for m,n in matches:
+            if m.distance<0.7*n.distance:
+                p1,p2=kp[m.queryIdx].pt,kp[m.trainIdx].pt
+                if euclidean(p1,p2)>p["min_distance"]:
+                    cv2.line(h,(int(p1[0]),int(p1[1])),(int(p2[0]),int(p2[1])),1,2)
+                    cv2.circle(h,(int(p1[0]),int(p1[1])),20,1,-1); cv2.circle(h,(int(p2[0]),int(p2[1])),20,1,-1)
+                    count+=1
+        if count<4: return np.zeros_like(h)
+        return sigmoid_normalize(cv2.GaussianBlur(h,p["blur_kernel"],0),p,modifiers=mods)
+    except: return h
+
+def run_temporal_analysis(frames,p=None,mods=None):
+    if not p: p=ALGO_PARAMS["temporal"]
+    if len(frames)<3: return None
+    idx=len(frames)//2; tgt=cv2.cvtColor(frames[idx],cv2.COLOR_BGR2GRAY); acc=np.zeros_like(tgt,float); valid=0
+    for i in range(len(frames)):
+        if i==idx: continue
+        acc+=cv2.absdiff(tgt,cv2.cvtColor(frames[i],cv2.COLOR_BGR2GRAY)); valid+=1
+    return sigmoid_normalize(cv2.GaussianBlur(acc/valid,p["blur_kernel"],0),p,modifiers=mods) if valid>0 else None
+EOF
+
+# 11. DETECTOR
+echo "📝 Writing app/detector.py..."
+cat << 'EOF' > app/detector.py
+import numpy as np; import cv2; import asyncio; from concurrent.futures import ThreadPoolExecutor; from PIL import Image; from . import algorithms; from app.config import ALGO_PARAMS; from app.scene import analyze_scene_complexity; from app.logger import get_logger
+logger=get_logger("Detector")
+class ForgeryDetector:
+    def __init__(self, iterations=1): self.iterations=iterations; self.executor=ThreadPoolExecutor(max_workers=1)
+    def _run(self, name, func, *args):
+        try:
+            if not args: return name,None,None
+            mods=args[-1]; real=args[:-1]; p=ALGO_PARAMS.get(name,ALGO_PARAMS["common"])
+            h=func(*real,p=p,mods=mods)
+            if h is None: return name,None,None
+            rm=np.max(h); logger.info(f"[{name}] Raw:{rm:.3f}"); t=min(p.get("center",0.5)+mods.get("center_shift",0)+0.05,0.95)
+            return name,h,(h>t).astype(np.uint8)*255
+        except Exception as e: logger.error(f"{name} Fail: {e}"); return name,None,None
+    async def process_image_async(self, ibytes, frames=None):
+        n=np.frombuffer(ibytes,np.uint8); bgr=cv2.imdecode(n,cv2.IMREAD_COLOR)
+        if bgr is None: raise ValueError("Decode Fail")
+        rgb=cv2.cvtColor(bgr,cv2.COLOR_BGR2RGB); gray=cv2.cvtColor(bgr,cv2.COLOR_BGR2GRAY); pil=Image.fromarray(rgb)
+        mode,mods,stats=analyze_scene_complexity(gray); logger.info(f"Scene: {mode}")
+        loop=asyncio.get_running_loop()
+        tasks=[
+            loop.run_in_executor(self.executor, self._run, 'slic', algorithms.run_slic_detection, rgb, gray, mods),
+            loop.run_in_executor(self.executor, self._run, 'ela', algorithms.run_ela_detection, pil, 90, mods),
+            loop.run_in_executor(self.executor, self._run, 'noise', algorithms.run_noise_detection, gray, mods),
+            loop.run_in_executor(self.executor, self._run, 'ghosting', algorithms.run_dct_analysis, gray, mods),
+            loop.run_in_executor(self.executor, self._run, 'frequency', algorithms.run_frequency_analysis, gray, mods),
+            loop.run_in_executor(self.executor, self._run, 'clone', algorithms.run_copy_move_detection, bgr, mods)
+        ]
+        if frames: tasks.append(loop.run_in_executor(self.executor, self._run, 'temporal', algorithms.run_temporal_analysis, frames, mods))
+        res=await asyncio.gather(*tasks); accum=np.zeros(gray.shape,float); ind=[]; valid=0
+        for n,h,m in res:
+            if h is None: continue
+            if h.shape!=gray.shape: h=cv2.resize(h,(gray.shape[1],gray.shape[0])); m=cv2.resize(m,(gray.shape[1],gray.shape[0]))
+            ind.append({'name':n,'score':float(np.max(h)),'heatmap':h,'mask':m})
+            w=2.0 if n in ['clone','frequency'] else 1.0; accum+=(h*w); valid+=w
+        if valid>0: accum/=valid
+        accum=algorithms.sigmoid_normalize(accum,params={"sensitivity":5,"center":0.25},modifiers=mods)
+        mask=(accum>0.5).astype(np.uint8)*255
+        a=accum; a3=cv2.merge([a,a,a]); red=np.zeros_like(rgb); red[:]=[255,0,0]
+        comp=(rgb.astype(float)*(1-a3)+red.astype(float)*a3).astype(np.uint8)
+        return ind, accum, mask, comp, rgb, gray, {"mode":mode,**stats}
+EOF
+
+# 12. METADATA
+echo "📝 Writing app/metadata.py..."
+cat << 'EOF' > app/metadata.py
+import json, io, subprocess
+from PIL import Image, ExifTags
+def _clean(v): 
+    if isinstance(v,bytes): 
+        try: return v.decode('utf-8','ignore').strip().replace('\x00','')
+        except: return "binary"
+    return str(v).strip().replace('\x00','')
+def extract_image_metadata(cnt, fname):
+    meta={"filename":fname,"size":len(cnt),"software_detected":False,"exif":{}}
+    try:
+        p=Image.open(io.BytesIO(cnt)); meta.update({"width":p.width,"height":p.height,"format":p.format})
+        exif=p._getexif() or {}
+        for k,v in exif.items():
+            key=ExifTags.TAGS.get(k,k); val=_clean(v); meta["exif"][str(key)]=val
+            if "adobe" in val.lower() or "photoshop" in val.lower(): meta["software_detected"]=True
+    except: pass
+    return meta
+def extract_video_metadata(path, sz):
+    m={"filename":path,"size":sz}; 
+    try: 
+        o=subprocess.check_output(f"ffprobe -v quiet -print_format json -show_format -show_streams \"{path}\"",shell=True).decode('utf-8','ignore').replace('\x00','')
+        d=json.loads(o); m.update(d.get("format",{}))
+    except: pass
+    return m
+EOF
+
+# 13. MAIN API
+echo "📝 Writing app/main.py..."
+cat << 'EOF' > app/main.py
+import uuid, os, shutil, json, datetime
+from fastapi import FastAPI, BackgroundTasks, UploadFile, File, Form, HTTPException
+from fastapi.responses import Response
+from pydantic import BaseModel
+from app.detector import ForgeryDetector
+from app.metadata import extract_image_metadata, extract_video_metadata
+from app.objects import detect_and_crop, create_context_image
+from app.storage import upload_file, save_visual_result, download_input
+import app.database as db
+from app.logger import get_logger
+import cv2
+import numpy as np
+
+logger = get_logger("Main")
+app = FastAPI()
+detector = ForgeryDetector(iterations=5)
+UPLOAD_DIR = "/tmp/uploads"; TEMP_DIR = "/tmp"
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+@app.on_event("startup")
+def startup(): 
+    try: import app.migrate_db as m; m.run_migration()
+    except: pass
+
+async def pipeline(job_id, src, is_url, local_path=None):
+    db.update_job(job_id, "processing")
+    files=[]
+    try:
+        if local_path: 
+            tpath=local_path; files.append(tpath)
+            with open(tpath,"rb") as f: content=f.read()
+        else:
+            content=download_input(src, is_url)
+        
+        is_video = (content[:32].find(b'ftyp') != -1)
+        
+        if is_video:
+            if not local_path: 
+                tpath=os.path.join(TEMP_DIR,f"{job_id}.mp4"); files.append(tpath)
+                with open(tpath,"wb") as f: f.write(content)
+            
+            vid_url = upload_file(tpath, job_id, "original.mp4", "video/mp4")
+            vmeta = extract_video_metadata(tpath, len(content))
+            
+            # Simple frame extraction (middle)
+            cap = cv2.VideoCapture(tpath); total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)); fps = cap.get(cv2.CAP_PROP_FPS)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, total//2); ret, frame = cap.read(); cap.release()
+            
+            if ret:
+                success, buf = cv2.imencode('.png', frame)
+                # Analyze single representative frame for now
+                ind, acc, msk, cmp, rgb, _, scn = await detector.process_image_async(buf.tobytes())
+                crops = detect_and_crop(rgb, job_id, 0); ctx_url = create_context_image(rgb, job_id, 0)
+                
+                # Uploads
+                src_url=save_visual_result(rgb,job_id,0,"source")
+                cmp_url=save_visual_result(cmp,job_id,0,"compound")
+                acc_url=save_visual_result(acc,job_id,0,"heatmap")
+                msk_url=save_visual_result(msk,job_id,0,"mask")
+
+                insights=[{"algo":"Metadatos","type":"metadata","value":"Info","data":{**vmeta,**scn},"original":src_url}]
+                insights.append({"algo":"OBJECTS","type":"metadata","value":f"{len(crops)}","data":{"crops":crops,"context_url":ctx_url}})
+                
+                for r in ind:
+                    h=save_visual_result(r['heatmap'],job_id,0,f"{r['name']}_hm")
+                    m=save_visual_result(r['mask'],job_id,0,f"{r['name']}_mk")
+                    insights.append({"algo":r['name'].upper(),"type":"classic_algo","value":r['score'],"heatmap":h,"mask":m})
+                
+                score=float(np.max(acc))
+                insights.append({"algo":"Veredicto","type":"classic_algo","value":score,"heatmap":acc_url,"mask":msk_url,"original":cmp_url})
+                
+                res = {"original_video_url": vid_url, "type": "video", "frames": [{"frame_index":0, "timestamp":"Mid", "original_frame":src_url, "insights":insights, "max_score":score}]}
+                db.update_job(job_id, "completed", result_data=res)
+
+        else: # IMAGE
+            meta = extract_image_metadata(content, "input")
+            ind, acc, msk, cmp, rgb, _, scn = await detector.process_image_async(content)
+            crops = detect_and_crop(rgb, job_id, 0); ctx_url = create_context_image(rgb, job_id, 0)
+            
+            src_url=save_visual_result(rgb,job_id,0,"source")
+            cmp_url=save_visual_result(cmp,job_id,0,"compound")
+            acc_url=save_visual_result(acc,job_id,0,"heatmap")
+            msk_url=save_visual_result(msk,job_id,0,"mask")
+
+            insights=[{"algo":"Metadatos","type":"metadata","value":"Info","data":{**meta,**scn},"original":src_url}]
+            insights.append({"algo":"OBJECTS","type":"metadata","value":f"{len(crops)}","data":{"crops":crops,"context_url":ctx_url}})
+            
+            for r in ind:
+                h=save_visual_result(r['heatmap'],job_id,0,f"{r['name']}_hm")
+                m=save_visual_result(r['mask'],job_id,0,f"{r['name']}_mk")
+                insights.append({"algo":r['name'].upper(),"type":"classic_algo","value":r['score'],"heatmap":h,"mask":m})
+            
+            score=float(np.max(acc))
+            insights.append({"algo":"Veredicto","type":"classic_algo","value":score,"heatmap":acc_url,"mask":msk_url,"original":cmp_url})
+            
+            db.update_job(job_id, "completed", result_data=[{"frame_index":0,"original_frame":src_url,"insights":insights,"max_score":score}])
+
+    except Exception as e:
+        logger.error(f"Pipeline Fail: {e}")
+        db.update_job(job_id, "failed", error_msg=str(e))
+    finally:
+        for f in files: 
+            if os.path.exists(f): os.remove(f)
+
+class InitUpload(BaseModel): filename:str; total_chunks:int; total_size:int; file_hash:str
+class Finalize(BaseModel): upload_id:str; file_hash:str
+class Payload(BaseModel): input_data:str; is_url:bool=False
+
+@app.post("/upload/init")
+async def init(p: InitUpload):
+    uid=str(uuid.uuid4()); d=os.path.join(UPLOAD_DIR,uid); os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d,"meta.json"),"w") as f: json.dump(p.dict(),f)
+    return {"upload_id":uid,"status":"ready"}
+
+@app.post("/upload/chunk")
+async def chunk(upload_id:str=Form(...), chunk_index:int=Form(...), chunk_data:UploadFile=File(...)):
+    with open(os.path.join(UPLOAD_DIR,upload_id,f"part_{chunk_index}"),"wb") as f: shutil.copyfileobj(chunk_data.file,f)
+    return {"status":"received"}
+
+@app.post("/upload/complete")
+async def complete(bg: BackgroundTasks, p: Finalize):
+    d=os.path.join(UPLOAD_DIR,p.upload_id); final=os.path.join(TEMP_DIR,f"{p.upload_id}.dat")
+    try:
+        with open(os.path.join(d,"meta.json")) as f: m=json.load(f)
+        with open(final,"wb") as out:
+            for i in range(m["total_chunks"]):
+                with open(os.path.join(d,f"part_{i}"),"rb") as part: shutil.copyfileobj(part,out)
+        shutil.rmtree(d); job_id=str(uuid.uuid4()); db.create_job(job_id)
+        bg.add_task(pipeline, job_id, "", False, final)
+        return {"job_id":job_id,"status":"queued"}
+    except Exception as e: return Response(str(e),500)
+
+@app.post("/submit_job")
+async def submit(bg: BackgroundTasks, p: Payload):
+    job_id=str(uuid.uuid4()); db.create_job(job_id)
+    bg.add_task(pipeline, job_id, p.input_data, p.is_url)
+    return {"job_id":job_id,"status":"queued"}
+
+@app.get("/status/{job_id}")
+async def status(job_id:str):
+    s=db.get_job_status(job_id); 
+    if not s: raise HTTPException(404,"Not found")
+    return Response(json.dumps(s), media_type="application/json")
+EOF
+
+echo "🔄 Rebuilding Container..."
+docker compose down -v
+docker compose build --no-cache forgery-detector
+
+echo "✅ Image Node Reconstructed."
+
+-----------------------------
+Found file: ./setup.sh
+#!/bin/bash
+
+# ==============================================================================
+# ROBUST FORGERY DETECTION SERVICE SETUP
+# ==============================================================================
+# This script builds the project structure, generates code, attempts to set up
+# a local environment (gracefully skipping if it fails), and builds a Docker image.
+# ==============================================================================
+
+PROJECT_NAME="forgery_detection_service"
+IMAGE_NAME="forgery-detector"
+APP_DIR="$PROJECT_NAME/app"
+
+# Helper function for status messages
+log() { echo -e "\033[1;34m[INFO]\033[0m $1"; }
+warn() { echo -e "\033[1;33m[WARN]\033[0m $1"; }
+err()  { echo -e "\033[1;31m[ERR ]\033[0m $1"; }
+
+# 1. Prepare Directory Structure
+log "Creating project directories..."
+mkdir -p "$APP_DIR"
+touch "$APP_DIR/__init__.py"
+
+# ==============================================================================
+# 2. GENERATE FILES
+# ==============================================================================
+
+log "Generating requirements.txt..."
+cat << 'EOF' > "$PROJECT_NAME/requirements.txt"
+fastapi>=0.104.0
+uvicorn>=0.24.0
+python-multipart>=0.0.6
+numpy>=1.26.0
+scikit-image>=0.22.0
+scikit-learn>=1.3.0
+opencv-python-headless>=4.8.0
+scipy>=1.11.0
+EOF
+
+log "Generating Core Logic (detector.py)..."
+cat << 'EOF' > "$APP_DIR/detector.py"
+import numpy as np
+import cv2
+import random
+from skimage.feature import hog
+from skimage.segmentation import slic
+from skimage.util import img_as_float
+from skimage import color
+from scipy.spatial.distance import euclidean
+
+class IterativeForgeryDetector:
+    def __init__(self, iterations=10):
+        self.iterations = iterations
+        # Configuration Ranges for Permutation
+        self.param_ranges = {
+            'n_segments': (50, 250),
+            'compactness': (5, 30),
+            'sigma': (0.5, 1.5)
+        }
+
+    def get_features(self, image_gray):
+        # 1. Gradient Magnitude
+        dx = cv2.Sobel(image_gray, cv2.CV_64F, 1, 0, ksize=3)
+        dy = cv2.Sobel(image_gray, cv2.CV_64F, 0, 1, ksize=3)
+        grad_mag = np.sqrt(dx**2 + dy**2)
+        
+        # Robust normalization
+        p5, p95 = np.percentile(grad_mag, 5), np.percentile(grad_mag, 95)
+        grad_mag = np.clip((grad_mag - p5) / (p95 - p5 + 1e-8), 0, 1)
+
+        # 2. HOG Energy
+        _, hog_image = hog(image_gray, orientations=9, pixels_per_cell=(8, 8),
+                           cells_per_block=(2, 2), visualize=True, block_norm='L2-Hys')
+        
+        p5, p95 = np.percentile(hog_image, 5), np.percentile(hog_image, 95)
+        hog_image = np.clip((hog_image - p5) / (p95 - p5 + 1e-8), 0, 1)
+        
+        return grad_mag, hog_image
+
+    def single_pass(self, image, gray_shape, grad_map, hog_map, params):
+        segments = slic(img_as_float(image), 
+                        n_segments=params['n_segments'], 
+                        compactness=params['compactness'], 
+                        sigma=params['sigma'],
+                        start_label=1)
+        
+        unique_segments = np.unique(segments)
+        segment_features = []
+        seg_stats = {}
+
+        # Profile Segments
+        for seg_val in unique_segments:
+            mask = (segments == seg_val)
+            stats = [
+                np.mean(grad_map[mask]), np.std(grad_map[mask]),
+                np.mean(hog_map[mask]), np.std(hog_map[mask])
+            ]
+            segment_features.append(stats)
+            seg_stats[seg_val] = stats
+            
+        segment_features = np.array(segment_features)
+        
+        # Calculate Deviation from Median
+        global_center = np.median(segment_features, axis=0)
+        heatmap_pass = np.zeros(gray_shape, dtype=float)
+        
+        dists = [euclidean(stats, global_center) for stats in segment_features]
+        dists = np.array(dists)
+        
+        if dists.max() > 0:
+            dists = (dists - dists.min()) / (dists.max() - dists.min())
+        else:
+            dists = np.zeros_like(dists)
+            
+        for i, seg_val in enumerate(unique_segments):
+            heatmap_pass[segments == seg_val] = dists[i]
+            
+        return heatmap_pass
+
+    def process_image(self, image_bytes):
+        nparr = np.frombuffer(image_bytes, np.uint8)
+        image = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        if image is None: raise ValueError("Invalid image")
+            
+        image_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        gray = color.rgb2gray(image_rgb)
+        
+        grad_map, hog_map = self.get_features(gray)
+        accumulator = np.zeros(gray.shape, dtype=float)
+        
+        for _ in range(self.iterations):
+            params = {
+                'n_segments': random.randint(*self.param_ranges['n_segments']),
+                'compactness': random.uniform(*self.param_ranges['compactness']),
+                'sigma': random.uniform(*self.param_ranges['sigma'])
+            }
+            accumulator += self.single_pass(image_rgb, gray.shape, grad_map, hog_map, params)
+            
+        final_prob = accumulator / self.iterations
+        final_prob = (final_prob - final_prob.min()) / (final_prob.max() - final_prob.min() + 1e-8)
+        
+        mask = final_prob > 0.75
+        tampered_section = np.zeros_like(image_rgb)
+        tampered_section[mask] = image_rgb[mask]
+        
+        return image_rgb, final_prob, tampered_section
+EOF
+
+log "Generating API Server (main.py)..."
+cat << 'EOF' > "$APP_DIR/main.py"
+import base64
+import cv2
+import numpy as np
+from fastapi import FastAPI, File, UploadFile, HTTPException
+from fastapi.responses import JSONResponse
+from app.detector import IterativeForgeryDetector
+
+app = FastAPI()
+detector = IterativeForgeryDetector(iterations=8) 
+
+def to_b64(img):
+    if len(img.shape) == 2: # Heatmap
+        img = (img * 255).astype(np.uint8)
+        img = cv2.applyColorMap(img, cv2.COLORMAP_JET)
+    else: # RGB
+        img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+    _, buf = cv2.imencode('.png', img)
+    return base64.b64encode(buf).decode('utf-8')
+
+@app.post("/detect")
+async def detect(file: UploadFile = File(...)):
+    try:
+        content = await file.read()
+        _, prob_map, tampered_part = detector.process_image(content)
+        
+        score = float(np.max(prob_map))
+        return {
+            "verdict": "TAMPERED" if score > 0.75 else "CLEAN",
+            "score": score,
+            "heatmap": to_b64(prob_map),
+            "tampered_region": to_b64(tampered_part)
+        }
+    except Exception as e:
+        raise HTTPException(500, detail=str(e))
+EOF
+
+log "Generating Dockerfile..."
+cat << 'EOF' > "$PROJECT_NAME/Dockerfile"
+FROM python:3.10-slim
+WORKDIR /code
+
+# Install system dependencies for OpenCV
+RUN apt-get update && apt-get install -y \
+    libglib2.0-0 libsm6 libxext6 libxrender-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY app ./app
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+EOF
+
+# ==============================================================================
+# 3. LOCAL ENVIRONMENT SETUP (Fail-Safe)
+# ==============================================================================
+log "Setting up Local Virtual Environment..."
+cd "$PROJECT_NAME" || exit
+
+# Attempt to detect if venv is available
+if ! python3 -m venv test_venv_check >/dev/null 2>&1; then
+    warn "Python 'venv' module seems missing."
+    if [ -x "$(command -v apt-get)" ]; then
+        log "Attempting to install 'python3-venv' (requires sudo)..."
+        if sudo apt-get update && sudo apt-get install -y python3-venv; then
+            log "Dependency installed successfully."
+        else
+            warn "Could not install python3-venv. Skipping local setup."
+            SKIP_LOCAL=1
+        fi
+    else
+        warn "Package manager not found. Skipping local setup."
+        SKIP_LOCAL=1
+    fi
+else
+    rm -rf test_venv_check
+fi
+
+if [ -z "$SKIP_LOCAL" ]; then
+    # Create venv
+    if python3 -m venv venv; then
+        source venv/bin/activate
+        log "Installing Python dependencies (local)..."
+        pip install --upgrade pip > /dev/null 2>&1
+        pip install -r requirements.txt > /dev/null 2>&1
+        
+        # Create Run Script
+        cat << 'EOF' > run_local.sh
+#!/bin/bash
+source venv/bin/activate
+echo "Starting Local Server on port 8000..."
+uvicorn app.main:app --reload --port 8000
+EOF
+        chmod +x run_local.sh
+        log "Local environment setup complete."
+    else
+        warn "Failed to create virtual environment. Skipping."
+    fi
+fi
+
+# ==============================================================================
+# 4. BUILD DOCKER IMAGE (Independent Step)
+# ==============================================================================
+echo ""
+log "Checking Docker availability..."
+
+if command -v docker &> /dev/null; then
+    log "Docker found. Building Image '$IMAGE_NAME'..."
+    log "(This will take a moment, please wait)..."
+    
+    # Run build in foreground to catch errors
+    if docker build -t "$IMAGE_NAME" .; then
+        # Create Docker Run Script
+        cat << EOF > run_docker.sh
+#!/bin/bash
+echo "Starting Docker Container on port 8000..."
+docker run -p 8000:8000 $IMAGE_NAME
+EOF
+        chmod +x run_docker.sh
+        log "Docker Build Complete."
+    else
+        err "Docker build failed. Check the output above."
+    fi
+else
+    warn "Docker not found. Skipping Docker build."
+fi
+
+echo ""
+echo "=========================================================="
+echo "SETUP FINISHED"
+echo "=========================================================="
+echo "Project location: $PROJECT_NAME"
+echo ""
+if [ -f "run_local.sh" ]; then
+    echo "1. Run Locally:   cd $PROJECT_NAME && ./run_local.sh"
+else
+    echo "1. Run Locally:   (Skipped due to missing env)"
+fi
+if [ -f "run_docker.sh" ]; then
+    echo "2. Run Docker:    cd $PROJECT_NAME && ./run_docker.sh"
+else
+    echo "2. Run Docker:    (Skipped, check Docker installation)"
+fi
+echo "=========================================================="
+
 -----------------------------
